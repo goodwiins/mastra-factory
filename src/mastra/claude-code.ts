@@ -392,13 +392,13 @@ export class ClaudeCode {
   /** Per chat: the Claude Code conversation to go on with, and how its last answer ended. */
   readonly #conversations = new Map<string, { id: string; tail: string }>();
   readonly #data: string;
-  /** The gate script and how long it waits for the owner. Tests give their own. */
-  readonly #gate: { script?: string; wait: number; settings?: object; mode: string; sending?: Sending };
+  /** The gate script, the `claude` it is for and how long it waits for the owner. Tests give their own. */
+  readonly #gate: { script?: string; claude?: string; wait: number; settings?: object; mode: string; sending?: Sending };
 
-  constructor({ data, secret, port, projects, gate }: { data: string; secret: string; port: number; projects: (session: string) => Promise<{ name: string; path: string }[]>; gate?: { script?: string; wait?: number; settings?: object; mode?: string; sending?: Sending } }) {
+  constructor({ data, secret, port, projects, gate }: { data: string; secret: string; port: number; projects: (session: string) => Promise<{ name: string; path: string }[]>; gate?: { script?: string; claude?: string; wait?: number; settings?: object; mode?: string; sending?: Sending } }) {
     this.#projects = projects;
     this.#data = data;
-    this.#gate = { script: gate?.script ?? gateScript(), wait: Math.min(gate?.wait ?? GATE_WAIT, GATE_WAIT), settings: gate?.settings, mode: gate?.mode ?? 'auto', sending: gate?.sending };
+    this.#gate = { script: gate?.script ?? gateScript(), claude: gate?.claude, wait: Math.min(gate?.wait ?? GATE_WAIT, GATE_WAIT), settings: gate?.settings, mode: gate?.mode ?? 'auto', sending: gate?.sending };
     this.#folder = join(data, 'claude');
     this.#key = createHmac('sha256', secret).update('claude-code').digest('hex');
     this.#sign = text => createHmac('sha256', secret).update(`always:${text}`).digest('hex');
@@ -547,7 +547,7 @@ export class ClaudeCode {
       const last = messages.map(({ role }) => role).lastIndexOf('assistant');
       const goOn = earlier && last >= 0 && text(messages[last]).trim().endsWith(earlier.tail) ? earlier : undefined;
       const child = spawn(
-        join(home, '.local/bin/claude'),
+        this.#gate.claude ?? join(home, '.local/bin/claude'),
         [
           ...talk,
           ...['--append-system-prompt-file', join(files, 'system.txt'), '--disallowedTools', 'AskUserQuestion'],

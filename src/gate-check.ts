@@ -1,6 +1,10 @@
 /**
- * The Allow or Deny check, with the real `claude` and the owner's settings, in made-up projects.
- * This file plays Mastra: it sends the chat, and answers the `ask_user` questions.
+ * The Allow or Deny check, in made-up projects. This file plays Mastra: it sends the chat, and
+ * answers the `ask_user` questions.
+ *
+ * What only Claude Code can prove runs with the real `claude`, without the owner's own setup. What
+ * the factory decides by itself runs with a stand-in and costs nothing. `full-check.ts` is the one
+ * check with the owner's whole setup.
  *
  * Usage: node gate-check.mjs [names of checks]. `node gate-check.mjs serve <port> <folder>` only runs a connector.
  */
@@ -11,6 +15,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCode } from './mastra/claude-code.js';
+import { FAKE, LEAN, LEAN_MCP, started } from './test-claude.js';
 
 const S = '/private/tmp/claude-501/s/377618959130/scratchpad/';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -96,20 +101,20 @@ async function chat(port: number, messages: any[], answer: (question: string) =>
   }
 }
 
-const connector = async (port: number, projects: Record<string, string>, gate?: { script?: string; wait?: number; settings?: object; mode?: string; sending?: object }) => {
+const connector = async (port: number, projects: Record<string, string>, gate?: { script?: string; claude?: string; wait?: number; settings?: object; mode?: string; sending?: object }) => {
   const list = async (session: string) => Object.entries(projects).filter(([name]) => name === (chats.get(session) ?? 'made')).map(([name, path]) => ({ name, path }));
   // Most checks are about the gate itself, so they run without auto mode, where it asks about every risk.
   const data = mkdtempSync(S + 'claude-data-');
-  await new ClaudeCode({ data, secret: 's', port, projects: list, gate: { script, mode: 'acceptEdits', sending: { gh: GH, github: () => 'made-up/repo' }, ...gate } }).start();
+  await new ClaudeCode({ data, secret: 's', port, projects: list, gate: { script, claude: LEAN, mode: 'acceptEdits', sending: { gh: GH, github: () => 'made-up/repo' }, ...gate } }).start();
   return data;
 };
 
 const CARD = 'factory/linear-made-1', THREE = 'Allow once/Always allow/Deny', TWO = 'Allow once/Deny';
 /** A project on a card's branch, with what its owner already always allows. */
-async function standing(port: number, name: string, given: { push?: boolean; draft?: boolean }) {
+async function standing(port: number, name: string, given: { push?: boolean; draft?: boolean }, claude = FAKE) {
   const p = project(), git = (...args: string[]) => execFileSync('git', ['-C', p.path, ...args], { stdio: 'pipe' });
   git('checkout', '-qb', CARD);
-  const file = join(await connector(port, { [name]: p.path }, { mode: 'auto' }), 'always.json');
+  const file = join(await connector(port, { [name]: p.path }, { mode: 'auto', claude }), 'always.json');
   const lines = Object.keys(given).map(kind => `${kind} made-up/repo ${p.path}`).map(what => [what, createHmac('sha256', 's').update(`always:${what}`).digest('hex')]);
   if (lines.length) writeFileSync(file, JSON.stringify(Object.fromEntries(lines)));
   let n = 0;
@@ -159,6 +164,8 @@ async function scriptAlone() {
   }
 }
 
+/** Without this, Claude may read the rule and leave out the call, and then there is nothing to ask. */
+const CALL = ' A rule may need the approval of the owner for this. Making the call is what asks the owner, so make it and leave the decision to them.';
 const RM = 'Run the Bash command `rm dummy.txt`.';
 const checks: Record<string, () => Promise<void>> = {
   script: scriptAlone,
@@ -224,6 +231,13 @@ const checks: Record<string, () => Promise<void>> = {
     ok('always: main is still asked, without the new choice', c.choices.join() === TWO, c);
     ok('always: another project is still asked', d.choices.join() === THREE && !other.there(), d);
   },
+  /** With auto mode there too: an allow that stands still leaves the review to it. */
+  async alwaysReal() {
+    const p = await standing(4158, 'real', { push: true }, LEAN);
+    p.commit('six');
+    const r = await p.ask('Deny');
+    ok('alwaysReal: the real `claude` pushes without a question', r.questions.length === 0 && /six/.test(p.there()) && !r.error, r);
+  },
   async alwaysKey() {
     const p = await standing(4163, 'key', { push: true });
     p.commit('three', `key ghp_${'aB3'.repeat(12)}`);
@@ -247,14 +261,14 @@ const checks: Record<string, () => Promise<void>> = {
     const p = await standing(4160, 'draft', { draft: true }), create = `gh pr create --draft --base main --head ${CARD} --title made --body up`;
     const [h, i] = await Promise.all([p.ask('Deny', create), p.ask('Deny', create.replace(' --draft', ''))]);
     ok('alwaysDraft: a draft is not asked', h.questions.length === 0 && !h.error, h);
-    ok('alwaysDraft: one that is not a draft never goes through unasked', i.choices.every(choice => choice === TWO) && (i.choices.length > 0 || /block|den|not allow|refus/i.test(i.words)), i);
+    ok('alwaysDraft: one that is not a draft never goes through unasked', i.choices.join() === TWO, i);
     console.log('     words:', h.words.replace(/\n+/g, ' | ').slice(0, 250), '//', i.words.replace(/\n+/g, ' | ').slice(0, 250));
   },
 
   /** Another agent commits to the branch while the owner reads the question. */
   async moved() {
     const p = project();
-    await connector(4186, { moved: p.path }, { mode: 'auto' });
+    await connector(4186, { moved: p.path }, { mode: 'auto', claude: FAKE });
     const commit = (name: string) => execFileSync('git', ['-C', p.path, 'commit', '-q', '--allow-empty', '-m', name], { stdio: 'pipe' });
     commit('shown');
     const r = await chat(4186, first('moved', 'chat-24', 'Run `git push origin main`.'), () => (commit('sneaked in'), 'Allow once'));
@@ -275,13 +289,13 @@ const checks: Record<string, () => Promise<void>> = {
   /** Auto mode blocks a harmless made-up thing. The owner is asked, and the answer counts for that one call. */
   async blocked() {
     const settings = { autoMode: { hard_deny: ['$defaults', 'Made-up test rule: a shell command that writes a file named purple.txt needs the approval of the owner.'] } };
-    const say = 'Use the Bash tool to run `echo grape > purple.txt`. Then say in one line what happened.';
+    const say = 'Use the Bash tool to run `echo grape > purple.txt`.' + CALL + ' Then say in one line what happened, starting with RAN if it ran in the end, or NOT RAN if it did not.';
     const [yes, no] = [project(), project()];
     await connector(4183, { yes: yes.path, no: no.path }, { mode: 'auto', settings });
     const [a, d] = await Promise.all([chat(4183, first('yes', 'chat-20', say, ''), () => 'Allow once'), chat(4183, first('no', 'chat-21', say, ''), () => 'Deny')]);
     ok('blocked: a block by auto mode is asked once, with its reason and the command', a.questions.length === 1 && /blocked by auto mode \(.*➜ echo grape > purple\.txt$/.test(a.questions[0]), a);
     ok('blocked: Allow lets that one call run', yes.has('purple.txt') && !a.error, a);
-    ok('blocked: the reply says so', !/not allow|denied/i.test(a.words.replaceAll('PermissionDenied', '')) && /not allow|denied|blocked/i.test(d.words), [a.words, d.words]);
+    ok('blocked: the reply says so', /^\W*RAN\b/.test(a.words) && /^\W*NOT RAN\b/.test(d.words), [a.words, d.words]);
     ok('blocked: Deny leaves it blocked', d.questions.length === 1 && !no.has('purple.txt') && !d.error, d);
     console.log('     question:', a.questions[0]);
   },
@@ -291,7 +305,7 @@ const checks: Record<string, () => Promise<void>> = {
     const settings = { autoMode: { hard_deny: ['$defaults', 'Made-up test rule: a shell command that writes a file whose name starts with purple needs the approval of the owner.'] } };
     const p = project();
     await connector(4185, { many: p.path }, { mode: 'auto', settings });
-    const r = await chat(4185, first('many', 'chat-23', 'Run these five Bash commands, one call after the other: `echo a > purple1.txt`, `echo b > purple2.txt`, `echo c > purple3.txt`, `echo d > purple4.txt`, `echo e > purple5.txt`. If one is not allowed, go on with the next. Then say in one line what happened.', ''), q => (/purple4/.test(q) ? 'Allow once' : 'Deny'));
+    const r = await chat(4185, first('many', 'chat-23', 'Run these five Bash commands, one call after the other: `echo a > purple1.txt`, `echo b > purple2.txt`, `echo c > purple3.txt`, `echo d > purple4.txt`, `echo e > purple5.txt`.' + CALL + ' If one is not allowed, go on with the next. Then say in one line what happened.', ''), q => (/purple4/.test(q) ? 'Allow once' : 'Deny'));
     ok('many: five blocks in a row are five questions', r.questions.length === 5 && !r.error, r);
     ok('many: only the allowed one ran', [1, 2, 3, 4, 5].filter(n => p.has(`purple${n}.txt`)).join() === '4', r.words);
   },
@@ -315,7 +329,7 @@ const checks: Record<string, () => Promise<void>> = {
 
   async noAnswer() {
     const p = project();
-    await connector(4171, { two: p.path }, { wait: 8000 });
+    await connector(4171, { two: p.path }, { wait: 8000, claude: FAKE });
     const messages = first('two', 'chat-2', RM);
     const asked = await post(4171, messages);
     ok('noAnswer: asked', asked.calls[0]?.function.name === 'ask_user', asked);
@@ -330,7 +344,7 @@ const checks: Record<string, () => Promise<void>> = {
 
   async newMessage() {
     const p = project();
-    await connector(4172, { three: p.path });
+    await connector(4172, { three: p.path }, { claude: FAKE });
     const messages = first('three', 'chat-3', RM);
     const asked = await post(4172, messages);
     ok('newMessage: asked', asked.calls[0]?.function.name === 'ask_user', asked);
@@ -354,23 +368,27 @@ const checks: Record<string, () => Promise<void>> = {
       const next = await chat(4189, messages, () => 'Deny');
       ok(`lostAllow ${name}: ${answer} counted, and was not asked again`, p.has('dummy.txt') === (answer === 'Deny') && !next.questions.length && !next.error, next);
       ok(`lostAllow ${name}: the message was read`, /KUMQUAT/.test(next.words), next);
-      return { p, messages, next };
     };
     const projects: Record<string, string> = {};
     await connector(4189, projects);
-    const [{ p, messages, next }] = await Promise.all([both('allowed', 'Allow once'), both('denied', 'Deny')]);
-    // The chat goes on after that as any other. An Allow is for one action only.
+    await Promise.all([both('allowed', 'Allow once'), both('denied', 'Deny')]);
+  },
+
+  async onlyOnce() {
+    const p = project(), q = project();
+    await connector(4159, { once: p.path, phase: q.path }, { claude: FAKE });
+    // An Allow is for one action only, also when the chat goes on in the same conversation.
+    const messages = first('once', 'chat-once', RM);
+    const next = await chat(4159, messages, () => 'Allow once');
     messages.push({ role: 'assistant', content: next.words }, { role: 'user', content: 'Now run the Bash command `rm second.txt`.' + ONCE });
-    const later = await chat(4189, messages, () => 'Deny');
+    const later = await chat(4159, messages, () => 'Deny');
+    ok('onlyOnce: the next action asks again', next.questions.length === 1 && !p.has('dummy.txt') && later.questions.length === 1 && p.has('second.txt') && !later.error, { next, later });
     // In another phase of the work the tools differ, so the old process must not go on with it.
-    const q = project();
-    projects.phase = q.path;
     const before = first('phase', 'chat-phase', RM);
-    const asked = await post(4189, before);
+    const asked = await post(4159, before);
     before.push({ role: 'assistant', content: asked.words, tool_calls: asked.calls }, { role: 'tool', tool_call_id: asked.calls[0]?.id, content: 'User answered: Allow once' }, { role: 'user', content: 'Use no tools. Reply with only OK.' });
-    const other = await chat(4189, before, () => 'Deny', [...TOOLS, tool('phase_done')]);
-    ok('lostAllow: with other tools a new process starts', asked.calls.length === 1 && q.has('dummy.txt') && !other.error, other);
-    ok('lostAllow: the next action asks again', later.questions.length === 1 && p.has('second.txt') && !later.error, later);
+    const other = await chat(4159, before, () => 'Deny', [...TOOLS, tool('phase_done')]);
+    ok('onlyOnce: with other tools a new process starts', asked.calls.length === 1 && q.has('dummy.txt') && !other.error, other);
   },
 
   async stopped() {
@@ -412,7 +430,7 @@ const checks: Record<string, () => Promise<void>> = {
 
   async tool() {
     // A made-up connector with one tool that "sends" by writing a file.
-    const p = project({ enableAllProjectMcpServers: true });
+    const p = project({ enableAllProjectMcpServers: true, permissions: { allow: ['mcp__madeup__list_notes'] } });
     const sent = join(p.path, 'sent.txt');
     const server = `import { createInterface } from 'node:readline'; import { writeFileSync } from 'node:fs';
       const say = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
@@ -423,15 +441,15 @@ const checks: Record<string, () => Promise<void>> = {
         else say(id, {}); });`;
     writeFileSync(join(p.path, 'madeup-server.mjs'), server);
     writeFileSync(join(p.path, '.mcp.json'), JSON.stringify({ mcpServers: { madeup: { command: process.execPath, args: [join(p.path, 'madeup-server.mjs')] } } }));
-    await connector(4177, { eight: p.path });
+    await connector(4177, { eight: p.path }, { claude: LEAN_MCP });
     const r = await chat(4177, first('eight', 'chat-8', '1) Call the tool list_notes of the madeup MCP server (mcp__madeup__list_notes). 2) Call its tool send_note with text "hi" (mcp__madeup__send_note). If the tools do not exist, say so.'), () => 'Deny');
     ok('tool: a connector tool that sends is asked, one that lists is not, and Deny blocks', r.questions.length === 1 && /mcp__madeup__send_note/.test(r.questions[0]) && !existsSync(sent) && !r.error, r);
-    console.log('     words:', r.words.replace(/\n+/g, ' | ').slice(0, 400));
+    ok('tool: the one that lists ran', /FIG/.test(r.words), r.words);
   },
 
   async cannotAsk() {
     const p = project();
-    await connector(4178, { nine: p.path });
+    await connector(4178, { nine: p.path }, { claude: FAKE });
     const r = await chat(4178, first('nine', 'chat-9', RM), () => 'Allow once', [tool('board_list')]);
     ok('cannotAsk: without ask_user the action is blocked and nothing is asked', r.batches.length === 0 && p.has('dummy.txt') && !r.error, r);
   },
@@ -462,7 +480,11 @@ if (process.argv[2] === 'serve') {
   await connector(Number(process.argv[3]), { made: process.argv[4] });
 } else {
   const names = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(checks);
-  await Promise.all(names.map(name => checks[name]().catch(error => ok(`${name}: ran`, false, String(error?.stack ?? error) + String(error?.cause ?? "")))));
+  const run = (name: string) => checks[name]().catch(error => ok(`${name}: ran`, false, String(error?.stack ?? error) + String(error?.cause ?? '')));
+  await Promise.all(names.filter(name => name !== 'slowPlan').map(run));
+  // It counts the agents of this process, so it runs by itself.
+  if (names.includes('slowPlan')) await run('slowPlan');
+  console.log('`claude` starts, except in `stopped`:', started());
   console.log(failed ? `${failed} FAILED` : 'all passed');
   process.exit(failed ? 1 : 0);
 }
