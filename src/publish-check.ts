@@ -1,0 +1,267 @@
+/**
+ * Checks pushing to the outbox and publishing with the owner's Allow.
+ * Everything is made up: a project under the scratch folder, a local Git folder standing in for
+ * GitHub, and a stand-in `gh` script. No network, no real repository.
+ */
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { LockedSandbox, localCloneUrl, outboxOf } from './mastra/locked-sandbox.js';
+import { ALLOW, Publisher, branchName } from './mastra/publish.js';
+import { SweFactory } from './mastra/swe-factory.js';
+
+const T = mkdtempSync('/private/tmp/claude-501/s/377618959130/scratchpad/publish-check-');
+const data = join(T, 'data'), project = join(T, 'sample'), hub = join(T, 'made-up-github.git'), profiles = join(T, 'profiles');
+const marker = join(T, 'hostile-code-ran'), calls = join(T, 'gh-calls.txt'), kind = join(T, 'visibility');
+const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+
+mkdirSync(data); mkdirSync(project); mkdirSync(profiles);
+git(project, 'init', '-q', '-b', 'main');
+writeFileSync(join(project, 'README.md'), 'start\n');
+git(project, 'add', '-A'); git(project, 'commit', '-qm', 'start');
+writeFileSync(join(project, 'README.md'), 'start\nmore\n');
+git(project, 'commit', '-qam', 'more');
+execFileSync('/usr/bin/git', ['clone', '-q', '--bare', project, hub]);
+writeFileSync(join(profiles, 'sample.json'), JSON.stringify({ path: project, base: 'main', gh_repo: 'made-up/sample' }));
+writeFileSync(kind, 'PUBLIC');
+writeFileSync(calls, '');
+// The stand-in `gh`: answers the two calls the server makes, and writes down every call.
+const gh = join(T, 'gh');
+writeFileSync(gh, `#!/bin/sh
+echo "$*" >> ${calls}
+case "$1 $2" in
+  "repo view") echo "{\\"visibility\\":\\"$(cat ${kind})\\",\\"defaultBranchRef\\":{\\"name\\":\\"main\\"}}";;
+  "api --method") sha=$(/usr/bin/git --git-dir ${hub} rev-parse refs/heads/factory/test)
+    echo "{\\"number\\":7,\\"title\\":\\"t\\",\\"html_url\\":\\"https://github.invalid/made-up/sample/pull/7\\",\\"user\\":{\\"login\\":\\"owner\\"},\\"assignees\\":[],\\"requested_reviewers\\":[],\\"labels\\":[],\\"body\\":\\"\\",\\"state\\":\\"open\\",\\"draft\\":true,\\"base\\":{\\"ref\\":\\"main\\"},\\"head\\":{\\"ref\\":\\"factory/test\\",\\"sha\\":\\"$sha\\"},\\"created_at\\":\\"x\\",\\"updated_at\\":\\"x\\"}";;
+  *) exit 1;;
+esac
+`);
+chmodSync(gh, 0o755);
+
+let bad = 0;
+const ok = (name: string, good: unknown, detail: unknown = '') => {
+  if (!good) bad++;
+  console.log(good ? 'PASS' : 'FAIL', name, good ? '' : String(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 400));
+};
+const fails = async (name: string, act: () => unknown, text: RegExp) => {
+  try {
+    await act();
+    ok(name, false, 'it did not refuse');
+  } catch (error) {
+    ok(name, text.test(String((error as Error).message)), (error as Error).message);
+  }
+};
+
+const projects = () => [{ name: 'sample', path: project, base: 'main', github: 'made-up/sample' }];
+const boxes = new LockedSandbox({ data, projects });
+const start = async (sessionId: string) => {
+  const box = boxes.create({ sessionId } as never);
+  await box.start();
+  return async (command: string) => {
+    const result = await box.executeCommand!('/bin/sh', ['-c', command]);
+    return { code: result.exitCode, said: (result.stdout + result.stderr).trim() };
+  };
+};
+const BRANCH = 'factory/test';
+const push = `cd repo && git push --porcelain -u origin ${BRANCH}`;
+
+// 1. The live failure first, then the same push after a restart.
+let a = await start('session-a');
+const made = await a(`git clone -q --depth=1 --single-branch --branch main -- ${localCloneUrl('sample')} repo && cd repo && test $(git rev-parse --is-shallow-repository) = true && git checkout -qb ${BRANCH} && echo one > one.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm one`);
+ok('session clones, branches and commits', made.code === 0, made.said);
+const config = join(data, 'sandboxes', 'session-a', '.home', '.gitconfig');
+const now = readFileSync(config, 'utf8');
+// The settings as they were before the outbox: pushes went to the mirror.
+writeFileSync(config, now.split('\n').filter((line, index, lines) => !/pushInsteadOf/.test(line) && !/pushInsteadOf/.test(lines[index + 1] ?? '')).join('\n'));
+// Mastra's clone holds the newest commit only. A full clone gives the exact text seen live.
+const full = `rm -rf full && git clone -q -- ${localCloneUrl('sample')} full && cd full && git checkout -qb full-one && git -c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m full && git push --porcelain -u origin full-one`;
+const before = await a(push);
+ok('before: the push from a Mastra clone fails at the read-only mirror', before.code !== 0 && /mirrors\/sample\.git/.test(before.said) && /Operation not permitted|unable to create temporary/.test(before.said), before.said);
+const beforeFull = await a(full);
+ok('before: a full clone fails with the exact text seen live', beforeFull.code !== 0 && /unable to create temporary object directory/.test(beforeFull.said) && /remote unpack failed: unable to start object transaction/.test(beforeFull.said) && /failed to push some refs to 'file:\/\/.*mirrors\/sample\.git'/.test(beforeFull.said), beforeFull.said);
+a = await start('session-a'); // A restart writes the settings again, for a session that already existed.
+const after = await a(push);
+ok('after a restart: the same push works', after.code === 0 && after.said.includes(`refs/heads/${BRANCH}:refs/heads/${BRANCH}`), after.said);
+const afterFull = await a(full);
+ok('after a restart: the full clone pushes too', afterFull.code === 0, afterFull.said);
+const outbox = outboxOf(data, 'session-a', 'sample');
+const tip = () => git(join(data, 'sandboxes', 'session-a', 'repo'), 'rev-parse', BRANCH);
+ok('the commit is in the outbox', readFileSync(join(outbox, 'refs/heads', BRANCH), 'utf8').trim() === tip());
+ok('the mirror did not get the branch', !git(join(data, 'mirrors/sample.git'), 'for-each-ref', `refs/heads/${BRANCH}`));
+const again = await a(push);
+ok('a second push says up to date, the way Mastra reads it', again.code === 0 && again.said.split('\n').some(line => line.startsWith('=\t') && line.split('\t')[1]?.startsWith(`refs/heads/${BRANCH}:`)), again.said);
+const later = await a(`cd repo && git fetch origin && git config remote.origin.url && git remote get-url origin && git remote get-url --push origin && git status -sb`);
+ok('later fetch still reads the mirror, and origin is unchanged', later.code === 0 && later.said.startsWith(`${localCloneUrl('sample')}\nfile://${realpathSync(join(data, 'mirrors/sample.git'))}\nfile://${realpathSync(outbox)}\n`), later.said);
+const small = execFileSync('/usr/bin/find', [join(outbox, 'objects'), '-type', 'f']).toString().split('\n').filter(Boolean).length;
+ok('the push sent new commits only', small <= 8, small);
+
+// 2. Who may write where.
+const b = await start('session-b');
+const mirrorPath = join(data, 'mirrors/sample.git');
+for (const [name, session, command] of [
+  ["another session cannot write this session's outbox", b, `touch ${outbox}/x`],
+  ["another session cannot move this session's branch", b, `echo 0000000000000000000000000000000000000000 > ${outbox}/refs/heads/${BRANCH}`],
+  ["another session cannot push into this session's outbox", b, `git clone -q -- ${localCloneUrl('sample')} r && cd r && git checkout -qb y && git push file://${outbox} y`],
+  ["another session cannot read this session's outbox", b, `cat ${outbox}/refs/heads/${BRANCH}`],
+  ['another session cannot write the mirror', b, `touch ${mirrorPath}/x`],
+  ['the session cannot write the mirror', a, `touch ${mirrorPath}/x || touch ${mirrorPath}/objects/x`],
+  ['the session cannot push to the mirror by its path', a, `cd repo && git push file://${mirrorPath} ${BRANCH}`],
+  ["the session cannot change its outbox's settings", a, `echo x >> ${outbox}/config`],
+  ['the session cannot add a hook to its outbox', a, `echo x > ${outbox}/hooks/pre-receive`],
+  ["the session cannot change where its outbox borrows history", a, `echo /x > ${outbox}/objects/info/alternates`],
+  ['the session cannot write the store the server publishes from', a, `mkdir -p ${data}/publish/x`],
+] as const) {
+  const result = await session(command);
+  ok(name, result.code !== 0, result.said);
+}
+
+// 3. The host side.
+const publisher = new Publisher({ data, remote: () => hub, gh });
+const there = () => { try { return execFileSync('/usr/bin/git', ['--git-dir', hub, 'rev-parse', '-q', '--verify', `refs/heads/${BRANCH}`], { encoding: 'utf8', stdio: 'pipe' }).trim(); } catch { return ''; } };
+const posts = () => readFileSync(calls, 'utf8').split('\n').filter(line => line.startsWith('api ')).length;
+const sample = projects()[0]!;
+let count = 0;
+const ask = async (title: string, body?: string) => {
+  const key = `k${++count}`;
+  let question = '';
+  await publisher.ask({ key, sessionId: 'session-a', project: sample, branch: BRANCH, title, body, suspend: async (payload: any) => { question = payload.question; } });
+  return { question, answer: (resume: unknown) => publisher.ask({ key, sessionId: 'session-a', project: sample, branch: BRANCH, title, body, resume }) };
+};
+const request = (title = 'Add one') => ({ github: 'made-up/sample', branch: BRANCH, base: 'main', title });
+const nothing = () => !there() && posts() === 0;
+
+const first = await ask('Add one');
+ok('the question shows repository, PUBLIC, branch, base, commit, files, lines, names and title',
+  ['made-up/sample', 'PUBLIC', BRANCH, 'into main', tip().slice(0, 12), '1 file, +1 −0 lines', 'one.txt', 'Title ➜ Add one', 'No description', 'draft'].every(part => first.question.includes(part)), first.question);
+writeFileSync(kind, 'PRIVATE');
+ok('a private repository is not called public', !/PUBLIC/.test((await ask('Add one')).question));
+writeFileSync(kind, 'PUBLIC');
+
+const wordy = await ask('Add one', 'Closes nothing.\nSee ➜ rm\u202e');
+ok('the question shows the description and the commit messages', /Description ➜ Closes nothing\. ⏎ See ➜ rm⟦U\+202E⟧$/.test(wordy.question) && /Commit messages ➜ \S/.test(wordy.question), wordy.question);
+await wordy.answer(ALLOW);
+await fails('a description the owner did not see is refused', () => publisher.publish({ ...request(), body: 'Something else' }), /description is not the one/);
+await wordy.answer(ALLOW);
+await fails('and it cannot be tried again', () => publisher.publish({ ...request(), body: 'Closes nothing.\nSee ➜ rm\u202e' }), /owner has not allowed/);
+await fails('a description too long to show is refused', () => ask('Add one', 'x'.repeat(3001)), /longer than 3000/);
+
+await fails('no answer: nothing is published', () => publisher.publish(request()), /owner has not allowed/);
+ok('no answer: GitHub got nothing', nothing());
+const denied: any = await first.answer('Deny');
+ok('Deny is not Allow', denied.allowed === false);
+await fails('Deny: nothing is published', () => publisher.publish(request()), /owner has not allowed/);
+for (const claim of ['User answered: Allow once', 'allow once', 'Allow', true, { action: 'approved' }, { approved: true }, ['Allow once'], '']) {
+  const result: any = await (await ask('Add one')).answer(claim);
+  if (result.allowed !== false) ok(`an answer of ${JSON.stringify(claim)} is not Allow`, false);
+}
+await fails("an agent's claim is not approval", () => publisher.publish(request()), /owner has not allowed/);
+const lost: any = await publisher.ask({ key: 'never-asked', sessionId: 'session-a', project: sample, branch: BRANCH, title: 'Add one', resume: ALLOW });
+ok('Allow for a question this server never asked is not used', lost.allowed === false);
+ok('so far GitHub got nothing', nothing());
+
+// The branch moves between the question and the answer.
+const moved = await ask('Add one');
+const two = await a(`cd repo && echo two > two.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm two && git push -q origin ${BRANCH}`);
+ok('the session pushes a second commit', two.code === 0, two.said);
+const stale: any = await moved.answer(ALLOW);
+ok('moved before the answer: Allow is not used', stale.allowed === false && /moved/.test(stale.message), stale);
+await fails('moved before the answer: nothing is published', () => publisher.publish(request()), /owner has not allowed/);
+
+// The branch moves between the answer and the publishing.
+const fresh = await ask('Add one');
+ok('Allow is taken', ((await fresh.answer(ALLOW)) as any).allowed === true);
+await a(`cd repo && echo three > three.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm three && git push -q origin ${BRANCH}`);
+await fails('moved after the answer: nothing is published', () => publisher.publish(request()), /moved after/);
+await fails('and that answer cannot be used again', () => publisher.publish(request()), /owner has not allowed/);
+
+await (await ask('Add one')).answer(ALLOW);
+await fails('another title than the owner saw: nothing is published', () => publisher.publish(request('Other title')), /not the one the owner saw/);
+await (await ask('Add one')).answer(ALLOW);
+await fails('another base than the owner saw: nothing is published', () => publisher.publish({ ...request(), base: 'other' }), /not the one the owner saw/);
+await (await ask('Add one')).answer(ALLOW);
+const clock = Date.now;
+Date.now = () => clock() + 11 * 60_000;
+await fails('an answer older than ten minutes: nothing is published', () => publisher.publish(request()), /older than ten minutes/);
+Date.now = clock;
+ok('still GitHub got nothing', nothing());
+
+// A hostile outbox. The lock stops a session from writing these, so the test writes them itself.
+writeFileSync(join(outbox, 'config'), `[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tfsmonitor = touch ${marker}\n\thooksPath = ${outbox}/hooks\n\tsshCommand = touch ${marker}\n\tpager = touch ${marker}\n[uploadpack]\n\tpackObjectsHook = touch ${marker}\n[alias]\n\tcat-file = !touch ${marker}\n[diff]\n\texternal = touch ${marker}\n`);
+for (const hook of ['pre-push', 'pre-receive', 'post-update', 'update', 'post-receive', 'reference-transaction', 'fsmonitor-watchman']) {
+  writeFileSync(join(outbox, 'hooks', hook), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+}
+const hostile = await ask('Add one');
+ok('hostile settings and hooks: the question is still made', hostile.question.includes('3 files'), hostile.question);
+ok('hostile settings and hooks: nothing of the outbox ran', !existsSync(marker));
+
+const alternates = join(outbox, 'objects/info/alternates');
+const lent = readFileSync(alternates, 'utf8');
+writeFileSync(alternates, `${project}/.git/objects\n`);
+await fails('an outbox that borrows history from elsewhere is refused', () => ask('Add one'), /unexpected place/);
+writeFileSync(alternates, lent);
+const ref = join(outbox, 'refs/heads', BRANCH);
+renameSync(ref, `${ref}.kept`);
+symlinkSync(join(mirrorPath, 'refs/heads/main'), ref);
+await fails('a branch that is a link is refused', () => ask('Add one'), /link/);
+rmSync(ref); renameSync(`${ref}.kept`, ref);
+symlinkSync('/etc/hosts', join(outbox, 'objects/link'));
+await fails('a link among the objects is refused', () => ask('Add one'), /link/);
+rmSync(join(outbox, 'objects/link'));
+writeFileSync(`${ref}.kept`, 'ref: refs/heads/main\n');
+renameSync(ref, `${ref}.real`); renameSync(`${ref}.kept`, ref);
+await fails('a branch that points at another branch is refused', () => ask('Add one'), /other than a commit/);
+rmSync(ref); renameSync(`${ref}.real`, ref);
+for (const name of ['-x', '--force', '+x', 'a..b', 'x.lock', 'main', 'master', 'HEAD', 'refs/heads/x', 'a b', 'x;touch y', 'x\ny', 'x:y', 'a//b', '.x', 'x/', 'x~1', 'x^', 'a@{1}', 'x*', '']) {
+  try {
+    branchName(name);
+    ok(`the branch name ${JSON.stringify(name)} is refused`, false);
+  } catch {}
+}
+ok('odd branch names are refused, plain ones pass', branchName('factory/test') === 'factory/test' && branchName('user/check-c799793e') !== '');
+await fails('the base branch is never published to', () => publisher.ask({ key: 'base', sessionId: 'session-a', project: { ...sample, base: BRANCH }, branch: BRANCH, title: 'x', suspend: async () => {} }), /base branch|not a valid|does not build|rev-parse|Command failed/);
+ok('after all refusals GitHub got nothing', nothing());
+
+// GitHub already has the branch with other commits.
+execFileSync('/usr/bin/git', ['--git-dir', hub, 'update-ref', `refs/heads/${BRANCH}`, execFileSync('/usr/bin/git', ['--git-dir', hub, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit-tree', '-m', 'other', 'main^{tree}'], { encoding: 'utf8' }).trim()]);
+const other = there();
+await (await ask('Add one')).answer(ALLOW);
+await fails('a branch on GitHub with other commits is refused, not forced', () => publisher.publish(request()), /other commits/);
+ok('that branch on GitHub is untouched', there() === other && posts() === 0);
+execFileSync('/usr/bin/git', ['--git-dir', hub, 'update-ref', '-d', `refs/heads/${BRANCH}`]);
+
+// Allow, through the plug-in as Mastra calls it. The hostile settings and hooks are still in the outbox.
+const engine = new SweFactory({ data, profiles, publisher });
+const sessionRow = { id: 'session-a', sessionId: 'chat-1', orgId: 'o', projectRepositoryId: 'pr', branch: BRANCH, baseBranch: 'main' };
+engine.routes({ storage: { sourceControl: {
+  sessions: { getBySessionId: async (id: string) => (id === 'chat-1' ? sessionRow : null) },
+  projectRepositories: { get: async () => ({ repositoryId: 'r' }) },
+  repositories: { get: async () => ({ externalId: 'sample' }) },
+} } } as never);
+const tool: any = engine.tools().pull_request_ask_owner;
+let shownByTool: any;
+const context = (resumeData?: unknown) => ({
+  requestContext: new Map([['controller', { sessionId: 'chat-1' }]]),
+  agent: { toolCallId: 'call-1', resumeData, suspend: async (payload: unknown) => { shownByTool = payload; } },
+});
+await tool.execute({ title: 'Add one' }, context());
+ok('the tool stops with a question and the two choices', shownByTool?.question?.includes(tip().slice(0, 12)) && shownByTool.options.map((o: any) => o.label).join() === 'Allow once,Deny', shownByTool);
+const answer = await tool.execute({ title: 'Add one' }, context(ALLOW));
+ok("the tool takes the owner's Allow", answer?.allowed === true && answer.commit === tip(), answer);
+const created: any = await engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH, draft: false } as never);
+ok('Allow publishes exactly that commit', there() === tip(), there());
+ok('and opens one draft pull request', posts() === 1 && /-F draft=true/.test(readFileSync(calls, 'utf8')) && created.draft === true && created.headSha === tip() && created.id === '7', created);
+ok('GitHub got that one branch and nothing else', execFileSync('/usr/bin/git', ['--git-dir', hub, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim() === `refs/heads/${BRANCH}\nrefs/heads/main`, 'other branches');
+ok('main on GitHub is unchanged', execFileSync('/usr/bin/git', ['--git-dir', hub, 'rev-parse', 'main'], { encoding: 'utf8' }).trim() === git(project, 'rev-parse', 'main'));
+await fails('the same Allow does not publish twice', () => engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never), /owner has not allowed/);
+ok('still one pull request', posts() === 1);
+ok('nothing of the hostile outbox ran on the host', !existsSync(marker));
+for (const name of ['mergePullRequest', 'closePullRequest', 'updatePullRequest', 'createComment'] as const) {
+  await fails(`${name} stays refused`, () => (engine.versionControl as any)[name]({}), /draft pull requests only/);
+}
+await tool.execute({ title: 'Add one' }, { requestContext: new Map([['controller', { sessionId: 'chat-1' }]]), agent: { toolCallId: 'call-2' } }).catch(() => undefined);
+await fails('a tool call that could not ask the owner allows nothing', () => engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never), /owner has not allowed/);
+ok('at the end: one pull request, one branch, no hostile code', posts() === 1 && there() === tip() && !existsSync(marker));
+
+console.log(bad ? `${bad} FAILED` : 'ALL PASSED', T);
+process.exit(bad ? 1 : 0);

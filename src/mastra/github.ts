@@ -1,0 +1,136 @@
+/**
+ * Reads pull requests from GitHub through the owner's own `gh` command.
+ *
+ * Every request is a GET. `gh` keeps its login to itself: this server never sees the token.
+ */
+import { execFile } from 'node:child_process';
+import { userInfo } from 'node:os';
+import { promisify } from 'node:util';
+
+import type { FactoryIntegration } from '@mastra/factory/integrations/base';
+
+type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
+type Reads = Pick<
+  VersionControl,
+  'listPullRequests' | 'getPullRequest' | 'listComments' | 'listReviews' | 'listReviewComments' | 'listRequestedReviewers'
+>;
+type Raw = Record<string, any>;
+type Ref = { sourceId: string; pullRequestId: string; cursor?: string };
+
+const run = promisify(execFile);
+const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/;
+const PAGE = 100;
+
+async function read(sourceId: string, path: string): Promise<any> {
+  if (!REPOSITORY.test(sourceId)) throw new Error('This project has no GitHub repository.');
+  const home = userInfo().homedir;
+  try {
+    const { stdout } = await run('gh', ['api', '--method', 'GET', `repos/${sourceId}/${path}`], {
+      env: { HOME: home, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`, GH_PROMPT_DISABLED: '1' },
+      timeout: 20_000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    return JSON.parse(stdout);
+  } catch (error) {
+    const said = String((error as { stderr?: string }).stderr ?? '');
+    if (said.includes('HTTP 404')) return null;
+    throw new Error(`GitHub did not answer. ${said.split('\n')[0] || 'Check `gh auth status`.'}`);
+  }
+}
+
+async function list(sourceId: string, path: string, cursor = '1') {
+  const page = Number(cursor);
+  if (!Number.isInteger(page) || page < 1) throw new Error('Unknown page.');
+  const rows: Raw[] = (await read(sourceId, `${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`)) ?? [];
+  return { rows, nextCursor: rows.length === PAGE ? String(page + 1) : null };
+}
+
+function pull({ sourceId, pullRequestId }: Ref) {
+  if (!/^[1-9]\d{0,9}$/.test(pullRequestId)) throw new Error('A pull request is a number.');
+  return [sourceId, pullRequestId] as const;
+}
+
+export const pullRequest = (raw: Raw) => ({
+  id: String(raw.number),
+  title: raw.title,
+  url: raw.html_url,
+  author: raw.user?.login ?? null,
+  assignees: raw.assignees.map((user: Raw) => user.login),
+  requestedReviewers: raw.requested_reviewers.map((user: Raw) => user.login),
+  labels: raw.labels.map((label: Raw) => label.name),
+  body: raw.body,
+  state: raw.state,
+  draft: Boolean(raw.draft),
+  merged: Boolean(raw.merged_at),
+  mergeable: raw.mergeable ?? null,
+  baseBranch: raw.base.ref,
+  headBranch: raw.head.ref,
+  headSha: raw.head.sha,
+  createdAt: raw.created_at,
+  updatedAt: raw.updated_at,
+});
+
+const comment = (raw: Raw) => ({
+  id: String(raw.id),
+  url: raw.html_url,
+  author: raw.user?.login ?? null,
+  body: raw.body ?? '',
+  createdAt: raw.created_at,
+  updatedAt: raw.updated_at,
+});
+
+export const pullRequestReads: Reads = {
+  async listPullRequests({ sourceId, state = 'open', includeDrafts = true, cursor }) {
+    const { rows, nextCursor } = await list(sourceId, `pulls?state=${state}`, cursor);
+    return { pullRequests: rows.map(pullRequest).filter(({ draft }) => includeDrafts || !draft), nextCursor };
+  },
+  async getPullRequest(ref) {
+    const [repository, number] = pull(ref);
+    const raw = await read(repository, `pulls/${number}`);
+    return raw && pullRequest(raw);
+  },
+  async listComments(ref) {
+    const [repository, number] = pull(ref);
+    const { rows, nextCursor } = await list(repository, `issues/${number}/comments`, ref.cursor);
+    return { comments: rows.map(comment), nextCursor };
+  },
+  async listReviews(ref) {
+    const [repository, number] = pull(ref);
+    const { rows, nextCursor } = await list(repository, `pulls/${number}/reviews`, (ref as Ref).cursor);
+    return {
+      reviews: rows.map(raw => ({
+        id: String(raw.id),
+        url: raw.html_url ?? null,
+        author: raw.user?.login ?? null,
+        body: raw.body ?? null,
+        state: raw.state.toLowerCase().replace('_', '-'),
+        commitId: raw.commit_id ?? null,
+        submittedAt: raw.submitted_at ?? null,
+      })),
+      nextCursor,
+    };
+  },
+  async listReviewComments(ref) {
+    const [repository, number] = pull(ref);
+    const { rows, nextCursor } = await list(repository, `pulls/${number}/comments`, ref.cursor);
+    return {
+      comments: rows.map(raw => ({
+        ...comment(raw),
+        path: raw.path,
+        line: raw.line ?? null,
+        side: raw.side ? raw.side.toLowerCase() : null,
+        commitId: raw.commit_id,
+        replyToId: raw.in_reply_to_id ? String(raw.in_reply_to_id) : null,
+      })),
+      nextCursor,
+    };
+  },
+  async listRequestedReviewers(ref) {
+    const [repository, number] = pull(ref);
+    const raw = await read(repository, `pulls/${number}/requested_reviewers`);
+    return {
+      users: (raw?.users ?? []).map((user: Raw) => user.login),
+      teams: (raw?.teams ?? []).map((team: Raw) => team.slug),
+    };
+  },
+};

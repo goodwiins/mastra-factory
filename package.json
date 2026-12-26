@@ -1,7 +1,7 @@
 {
-  "name": "template-factory",
+  "name": "template-factory-self-hosted",
   "version": "1.0.0",
-  "description": "An agent-powered software delivery environment built on Mastra.",
+  "description": "A self-hosted, agent-powered software delivery environment built on Mastra.",
   "main": "src/mastra/index.ts",
   "private": true,
   "scripts": {
@@ -9,7 +9,8 @@
     "check": "tsc --noEmit",
     "build": "mastra build",
     "start": "mastra start",
-    "deploy": "mastra deploy"
+    "db:up": "docker compose up -d --wait",
+    "db:down": "docker compose down"
   },
   "keywords": [],
   "author": "",
@@ -19,8 +20,10 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
+    "@mastra/auth-better-auth": "^1.1.13",
     "@mastra/core": "latest",
     "@mastra/factory": "latest",
+    "@mastra/libsql": "^1.35.1",
     "@mastra/pg": "latest",
     "zod": "^4.5.0"
   },
