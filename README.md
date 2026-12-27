@@ -1,100 +1,125 @@
-# Mastra Factory
+# Mastra Factory (self-hosted)
 
 Mastra Factory is an open source environment for building software with coding agents. Connect your repository to turn issues into plans, implementations, and reviewed pull requests.
 
-Scaffold it with [`npm create factory`](https://www.npmjs.com/package/create-factory). This project contains the Factory Server and its configuration. Keep it separate from the repository you want agents to change.
+This template runs the Factory Server entirely on infrastructure you operate, with no Mastra platform services. Keep it separate from the repository you want agents to change.
 
 Read the [documentation](https://factory.mastra.ai/) or [watch the Mastra Factory overview](https://youtu.be/iMA-Xkhj7fU).
 
+## What it uses
+
+`src/mastra/index.ts` wires each service explicitly:
+
+| Service     | Provider                                   | Configured by                       |
+| ----------- | ------------------------------------------ | ----------------------------------- |
+| Storage     | PostgreSQL with pgvector                   | `DATABASE_URL`                      |
+| Auth        | [WorkOS](https://workos.com)               | `WORKOS_*`                          |
+| Source code | Your own GitHub App                        | `GITHUB_APP_*`                      |
+| Sandboxes   | Local — agent commands run on this machine | —                                   |
+| Secrets     | AES encryption of stored credentials       | `FACTORY_CREDENTIAL_ENCRYPTION_KEY` |
+
+To change a service, replace its instance in `src/mastra/index.ts`. See [Configure your Factory](#configure-your-factory).
+
+> [!WARNING]
+> Local sandboxes run agent commands as the server's user, with access to its files and network. Use them only on a machine dedicated to this Factory. For shared or multi-tenant hosts, replace `LocalFactorySandbox` with an isolated provider such as `E2BFactorySandbox`.
+
+## On this Mac
+
+The factory and its iPhone link start when you log in, and again after a crash. They are two login items:
+
+- `local.mastra-factory.server`: the factory, on port 4111.
+- `local.mastra-factory.phone`: the iPhone link, on port 4115.
+
+| To do this | Use this |
+| --- | --- |
+| See the logs | `.data/logs/server.log` and `.data/logs/phone.log` |
+| Stop both, and stop starting them at login | `login/uninstall.sh` |
+| Start both, now and at each login | `login/install.sh` |
+| See what is always allowed | `./always.sh` |
+| Ask about everything again, at once | `./always.sh off` |
+
+**Do not edit files in `src` while the factory runs.** Each change restarts the server at once. That stops the agents that are working and drops the questions that are waiting. To install a change:
+
+1. Make and test it in a copy of this folder.
+2. Wait until no agent works and no question waits.
+3. Run `login/uninstall.sh`.
+4. Back up `.data/factory.db` and the files that you replace, then copy the new files.
+5. Run `login/install.sh`.
+
 ## Start the Factory Server
 
-This template uses Mastra platform services for authentication and sandboxes, and PostgreSQL for storage. `npm create factory` provisions a platform project and a Postgres database and writes their credentials to `.env`. For a direct checkout, run `npm install`, copy `.env.example` to `.env`, and fill in the values from your Mastra platform project. To run without the platform, use `npm create factory -- --no-platform`, which scaffolds the self-hosted template instead.
+1. Install dependencies with `npm install` (`npm create factory` already did this).
+1. Copy `.env.example` to `.env` (`npm create factory` already did this).
+1. Generate a credential encryption key and save it as `FACTORY_CREDENTIAL_ENCRYPTION_KEY`. Preserve it across restarts and deployments, and keep a protected backup.
 
-`npm create factory` also generates `FACTORY_CREDENTIAL_ENCRYPTION_KEY`, which encrypts stored model keys and integration secrets. If it's missing from `.env`, generate a key once for this project:
+   ```bash
+   openssl rand -base64 32
+   ```
 
-```bash
-openssl rand -base64 32
-```
+1. Start the local PostgreSQL service and set `DATABASE_URL=postgres://factory:factory@localhost:54330/factory`:
 
-Save the output as `FACTORY_CREDENTIAL_ENCRYPTION_KEY` in `.env`. Preserve the key across restarts and deployments, and keep a protected backup. See [credential encryption](https://factory.mastra.ai/reference/configuration#stored-credential-encryption) for details.
+   ```bash
+   npm run db:up
+   ```
 
-From the Factory project directory, start the server:
+1. Create a [WorkOS](https://dashboard.workos.com) application. Set `WORKOS_API_KEY`, `WORKOS_CLIENT_ID`, and a 32+ character `WORKOS_COOKIE_PASSWORD`. Add `http://localhost:4111/auth/callback` as a redirect URI.
+1. [Create a GitHub App](https://factory.mastra.ai/configure/github) and fill in the `GITHUB_APP_*` variables.
+1. Install Git and your repository's build tools on this machine, then start the server:
 
-```bash
-npm run dev
-```
+   ```bash
+   npm run dev
+   ```
 
-With the default setup, open the local URL printed by the server and sign in through Mastra platform. One server serves both the Factory UI and API. After login you'll see an onboarding wizard, select the repository agents should change. Use **Manage GitHub connection** to grant the GitHub App access if the repository is missing. Optionally add Linear. Connect a model provider using an API key or a supported subscription, then choose the Factory model.
+Open the local URL printed by the server and sign in. The onboarding wizard asks you to select the repository agents should change and connect a model provider.
 
 ## Run your first issue
 
-1. Open **Settings → Work Intake → GitHub issues**. Enable **Sync GitHub issues** and select your repository. Each teammate chooses their own issue sources.
+1. Open **Settings → Work Intake → GitHub issues**. Enable **Sync GitHub issues** and select your repository.
 1. Create a small GitHub issue, such as adding contribution guidance to the repository's README.
 1. Find the issue in **Work → Intake**, select **Investigate**, and open its session to follow the agent's work.
 
-Continue with the [issue-to-pull-request walkthrough](https://factory.mastra.ai/#create-your-first-pull-request) to review a plan and take the change through implementation and pull request review.
+Continue with the [issue-to-pull-request walkthrough](https://factory.mastra.ai/#create-your-first-pull-request).
 
 ## Configure your Factory
 
-Choose authentication, storage, and sandboxes independently. Model providers and issue sources are configured through the Factory UI. Server settings live in `.env`; restart the server after changing them.
-
-| Configuration                                              | What you can change                                                           |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [Models](https://factory.mastra.ai/configure/models)       | Provider access, personal or organization credentials, and the default model. |
-| [GitHub](https://factory.mastra.ai/configure/github)       | Repository access and personal issue intake.                                  |
-| [Linear](https://factory.mastra.ai/configure/linear)       | Workspace connection, project selection, and routing issues to a Factory.     |
-| [Jira](https://factory.mastra.ai/configure/jira)           | Site connections, project selection, and routing issues to a Factory.         |
-| [Slack](https://factory.mastra.ai/configure/slack)         | App setup, account linking, and starting sessions from Slack.                 |
-| [Auth](https://factory.mastra.ai/configure/auth)           | Mastra platform sign-in or another provider with Server and Studio support.   |
-| [Storage](https://factory.mastra.ai/configure/storage)     | The database connection or Factory storage adapter.                           |
-| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | Mastra platform, local execution, or another Mastra sandbox provider.         |
-
-The server requires `DATABASE_URL`, a PostgreSQL database with pgvector. Deployments to Mastra platform receive it from the project's attached database.
-
-Slack is bundled but disabled unless you set Slack credentials. For webhook mode, set `SLACK_APP_SIGNING_SECRET`, `SLACK_APP_BOT_TOKEN`, `SLACK_APP_CLIENT_ID`, and `SLACK_APP_CLIENT_SECRET`. For Socket Mode, use `SLACK_APP_TOKEN` instead of `SLACK_APP_SIGNING_SECRET`; the other three variables are still needed. A bot token alone cannot receive events or link Slack users, and an incomplete configuration fails at startup rather than silently disabling Slack. Set `MASTRACODE_PUBLIC_URL` to your HTTPS Factory origin for account-linking callbacks; for local development, set `MASTRACODE_CHANNELS_PUBLIC_URL` to an HTTPS tunnel origin instead. See [Slack configuration](https://factory.mastra.ai/configure/slack) for app setup and callback URLs.
-
-With `MASTRA_PLATFORM_SECRET_KEY` (or `MASTRA_PLATFORM_ACCESS_TOKEN`) set, `npm run dev` runs agent commands in local sandboxes on your machine, and deployments use Mastra platform sandboxes, which also need `MASTRA_PROJECT_ID` and `MASTRA_ENVIRONMENT_ID`. To pick a sandbox yourself, pass `sandbox` to `MastraFactory` in `src/mastra/index.ts`, for example `new LocalFactorySandbox()` from `@mastra/factory`.
+| Configuration                                              | What you can change                                                       |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [Models](https://factory.mastra.ai/configure/models)       | Provider access, personal or organization credentials, and default model. |
+| [GitHub](https://factory.mastra.ai/configure/github)       | Repository access and personal issue intake.                              |
+| [Linear](https://factory.mastra.ai/configure/linear)       | Add a `LinearIntegration` to `integrations`.                              |
+| [Jira](https://factory.mastra.ai/configure/jira)           | Add a `JiraIntegration` to `integrations`.                                |
+| [Slack](https://factory.mastra.ai/configure/slack)         | Add a `SlackIntegration` to `integrations`.                               |
+| [Auth](https://factory.mastra.ai/configure/auth)           | Replace `MastraAuthWorkos` with another auth provider.                    |
+| [Storage](https://factory.mastra.ai/configure/storage)     | Replace `PgFactoryStorage` with another Factory storage adapter.          |
+| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | Replace `LocalFactorySandbox`, for example with `E2BFactorySandbox`.      |
 
 ## Deploy
 
-### Mastra platform
-
-Deploy the Factory Server to your Mastra platform project:
-
-```bash
-npm run deploy
-```
-
-The CLI reports the deployed Factory URL. See [Deployment](https://factory.mastra.ai/deployment) for environment configuration and deployment options.
-
-### Self-host
-
-Run Factory as a persistent Node.js service on a virtual machine or in a container. Configure persistent storage and set `MASTRACODE_PUBLIC_URL` to the public HTTPS origin. Supply your provider credentials through the deployment environment, then build and start the server:
+Run Factory as a persistent Node.js service on a virtual machine or in a container. Set `MASTRACODE_PUBLIC_URL` to the public HTTPS origin, update your WorkOS and GitHub App callback URLs to match, and supply the `.env` values through the deployment environment. Then build and start the server:
 
 ```bash
 npm run build
 npm run start
 ```
 
-Keep the project's CLI dependencies installed for these commands. You can use Mastra platform services while hosting the Factory Server elsewhere. See [self-hosting](https://factory.mastra.ai/deployment#self-host) for runtime requirements and setup steps.
+See [self-hosting](https://factory.mastra.ai/deployment#self-host) for runtime requirements.
 
 ## Scripts
 
-| Script           | What it does                                         |
-| ---------------- | ---------------------------------------------------- |
-| `npm run dev`    | Start the local Factory Server with its UI and API.  |
-| `npm run check`  | Typecheck the Factory Server.                        |
-| `npm run build`  | Build the server and Factory UI in `.mastra/output`. |
-| `npm run start`  | Run the production build.                            |
-| `npm run deploy` | Build and deploy to Mastra platform.                 |
+| Script                              | What it does                                         |
+| ----------------------------------- | ---------------------------------------------------- |
+| `npm run dev`                       | Start the local Factory Server with its UI and API.  |
+| `npm run build`                     | Build the server and Factory UI in `.mastra/output`. |
+| `npm run start`                     | Run the production build.                            |
+| `npm run db:up` / `npm run db:down` | Start or stop the local PostgreSQL service.          |
 
 ## Troubleshooting
 
 - **Runtime:** Use a Node.js version that matches `engines.node` in this project's `package.json`.
-- **Port changes:** Set `PORT` and update `MASTRACODE_PUBLIC_URL` to match. Update callback URLs for any auth or integration apps you manage.
+- **Port changes:** Set `PORT` and update `MASTRACODE_PUBLIC_URL` to match. Update your WorkOS and GitHub App callback URLs.
 - **Missing issues:** Check repository access and your **Work Intake** selections. See [intake troubleshooting](https://factory.mastra.ai/troubleshooting#intake-is-empty).
 
-See [Troubleshooting](https://factory.mastra.ai/troubleshooting) for sign-in, provider access, and sandbox errors, or [Environment variables](https://factory.mastra.ai/reference/configuration) for server settings.
+See [Troubleshooting](https://factory.mastra.ai/troubleshooting) or [Environment variables](https://factory.mastra.ai/reference/configuration).
 
 ## License
 

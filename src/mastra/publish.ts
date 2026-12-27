@@ -1,0 +1,310 @@
+/**
+ * Publishes one pushed commit to GitHub as a draft pull request, after the owner said Allow.
+ *
+ * A session pushes into its outbox (see locked-sandbox.ts). An agent wrote that folder, so nothing
+ * in it is trusted: Git never runs inside it. This file reads the branch from its file, copies the
+ * commit's new objects into a store of its own with every object checked, and from then on uses
+ * that copy only. The outbox's settings and hooks are never read.
+ *
+ * The owner's answer is for one commit of one branch with one title. It is used once and lasts ten
+ * minutes. Without it, or after any error, nothing leaves this Mac. Nothing here forces a push,
+ * deletes a branch or writes to the base branch.
+ */
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+import { outboxOf } from './locked-sandbox.js';
+import { visible } from './risk.js';
+
+const run = promisify(execFile);
+
+export const ALLOW = 'Allow once';
+const CHOICES = [
+  { label: ALLOW, description: 'Publish this commit and open the draft pull request.' },
+  { label: 'Deny', description: 'Publish nothing.' },
+];
+const LASTS = 10 * 60_000;
+const COMMIT = /^[0-9a-f]{40}$/;
+const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/;
+/** Most files a store may hold before it is refused, and the largest copy in bytes. */
+const MOST_FILES = 50_000;
+const LARGEST = 200 * 1024 * 1024;
+
+export type Project = { name: string; path: string; base?: string; github?: string };
+export type Options = {
+  data: string;
+  /** For tests: the address a repository is pushed to, and the `gh` to use. */
+  remote?: (github: string) => string;
+  gh?: string;
+};
+type Asked = { sessionId: string; name: string; github: string; branch: string; base: string; commit: string; title: string; body: string; until?: number };
+
+/** What was shown to the owner, by tool call, and what the owner allowed, by repository and branch. */
+const shown = new Map<string, Asked>();
+const allowed = new Map<string, Asked>();
+
+/** An agent's words on one line, with tricks made visible and a note when some are left out. */
+function plain(text: string, most: number) {
+  const whole = visible(text).replace(/\n/g, ' ⏎ ');
+  return whole.length > most ? `${whole.slice(0, most)} [shortened: ${whole.length} characters in all. Deny if the hidden part matters.]` : whole;
+}
+
+/** A branch name as plain as the ones Mastra makes. Anything else is refused. */
+export function branchName(name: string) {
+  const plain =
+    /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(name) &&
+    !/\.\.|\/\/|\/\.|\.\/|@\{|\.lock(\/|$)|[./]$/.test(name) &&
+    !/^(HEAD|main|master|trunk|develop|production|release)$/i.test(name) &&
+    !name.startsWith('refs/');
+  if (!plain) throw new Error(`The branch name ${JSON.stringify(visible(name).slice(0, 80))} is not one this server publishes.`);
+  return name;
+}
+
+/** A folder or file that is really there, and is not a link to somewhere else. */
+function plainEntry(path: string, kind: 'folder' | 'file') {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (entry.isSymbolicLink() || !(kind === 'folder' ? entry.isDirectory() : entry.isFile())) {
+    throw new Error('The outbox holds a link or an unexpected kind of file. Nothing was read from it.');
+  }
+  return true;
+}
+
+/** Refuses an outbox with a link anywhere in it, or with more files than a push makes. */
+function noLinks(folder: string) {
+  let count = 0;
+  const walk = (path: string) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (++count > MOST_FILES) throw new Error('The outbox holds too many files.');
+      if (entry.isDirectory()) walk(join(path, entry.name));
+      else if (!entry.isFile()) throw new Error('The outbox holds a link or an unexpected kind of file. Nothing was read from it.');
+    }
+  };
+  plainEntry(folder, 'folder');
+  walk(folder);
+}
+
+/** The commit a branch of the outbox points at, read from its file. Git does not run for this. */
+export function pushed(outbox: string, branch: string): string | undefined {
+  branchName(branch);
+  let path = outbox;
+  const parts = ['refs', 'heads', ...branch.split('/')];
+  for (const [index, part] of parts.entries()) {
+    path = join(path, part);
+    if (!plainEntry(path, index === parts.length - 1 ? 'file' : 'folder')) {
+      path = '';
+      break;
+    }
+  }
+  let commit: string | undefined;
+  if (path) commit = readFileSync(path, 'utf8').trim();
+  else if (plainEntry(join(outbox, 'packed-refs'), 'file')) {
+    const line = readFileSync(join(outbox, 'packed-refs'), 'utf8').split('\n').find(text => text.endsWith(` refs/heads/${branch}`));
+    commit = line?.split(' ')[0];
+  }
+  if (commit !== undefined && !COMMIT.test(commit)) throw new Error('The outbox names something other than a commit for this branch.');
+  return commit;
+}
+
+export class Publisher {
+  readonly #data: string;
+  readonly #remote: (github: string) => string;
+  readonly #gh: string;
+
+  constructor(options: Options) {
+    this.#data = options.data;
+    this.#remote = options.remote ?? (github => `https://github.com/${github}.git`);
+    this.#gh = options.gh ?? 'gh';
+  }
+
+  /** This server's own copy of what it was asked to publish. Sessions cannot write it. */
+  #store(name: string) {
+    const folder = join(this.#data, 'publish', `${name}.git`);
+    if (!existsSync(join(folder, 'HEAD'))) {
+      mkdirSync(join(this.#data, 'publish'), { recursive: true });
+      execFileSync('/usr/bin/git', ['init', '-q', '--bare', '--template=', folder], { stdio: 'pipe' });
+      mkdirSync(join(folder, 'objects', 'info'), { recursive: true });
+    }
+    // The mirror lends the project's history, so only new commits are copied.
+    writeFileSync(join(folder, 'objects', 'info', 'alternates'), `${join(this.#data, 'mirrors', `${name}.git`, 'objects')}\n`);
+    return folder;
+  }
+
+  /** Git in the store, with no settings of the owner or the system, no hooks and no prompts. */
+  #git(name: string, args: string[], extra: { env?: Record<string, string>; input?: Buffer | string; home?: boolean } = {}) {
+    const store = this.#store(name);
+    return execFileSync(
+      '/usr/bin/git',
+      ['--git-dir', store, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'protocol.ext.allow=never', ...args],
+      {
+        env: {
+          PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+          HOME: extra.home ? userInfo().homedir : join(this.#data, 'publish'),
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_ATTR_NOSYSTEM: '1',
+          GH_PROMPT_DISABLED: '1',
+          ...extra.env,
+        },
+        input: extra.input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        maxBuffer: LARGEST,
+        timeout: 120_000,
+      },
+    );
+  }
+
+  /**
+   * Copies the branch's new commits from the outbox into the store and returns the commit.
+   * The outbox is only an extra place to find objects: its settings, hooks and lists are not used.
+   */
+  take(sessionId: string, name: string, branch: string): string {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId) || !/^[A-Za-z0-9._-]{1,100}$/.test(name)) throw new Error('Unexpected session or project.');
+    const outbox = outboxOf(this.#data, sessionId, name);
+    noLinks(outbox);
+    const commit = pushed(outbox, branch);
+    if (!commit) throw new Error(`The branch ${branch} has not been pushed. Push it with source_control_push_branch first.`);
+    const mirror = join(this.#data, 'mirrors', `${name}.git`);
+    // An outbox may borrow history from the mirror only. Any other place could leak another repository.
+    const borrowed = join(outbox, 'objects', 'info', 'alternates');
+    if (plainEntry(borrowed, 'file') && readFileSync(borrowed, 'utf8').trim() !== join(mirror, 'objects')) {
+      throw new Error('The outbox borrows history from an unexpected place. Nothing was read from it.');
+    }
+    const from = { env: { GIT_ALTERNATE_OBJECT_DIRECTORIES: join(outbox, 'objects') } };
+    if (this.#git(name, ['cat-file', '-t', commit], from).toString().trim() !== 'commit') throw new Error('The branch does not point at a commit.');
+    const known = execFileSync('/usr/bin/git', ['--git-dir', mirror, 'for-each-ref', '--format=^%(objectname)', 'refs/heads'], { encoding: 'utf8' });
+    const objects = this.#git(name, ['rev-list', '--objects', '--stdin'], { ...from, input: `${commit}\n${known}` });
+    const pack = this.#git(name, ['pack-objects', '--stdout', '-q'], { ...from, input: objects });
+    // `--strict` checks every object and that nothing it needs is missing.
+    this.#git(name, ['index-pack', '--stdin', '--strict'], { input: pack });
+    return commit;
+  }
+
+  /** What the owner is shown: read from the store only. */
+  facts(project: Project, branch: string, commit: string, title: string, body = '') {
+    const { name, github } = project;
+    const base = project.base ?? 'main';
+    if (!github || !REPOSITORY.test(github)) throw new Error('This project has no GitHub repository.');
+    if (branch === base) throw new Error('This server does not publish to the base branch.');
+    const mirror = join(this.#data, 'mirrors', `${name}.git`);
+    const start = execFileSync('/usr/bin/git', ['--git-dir', mirror, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).trim();
+    const text = (args: string[]) => this.#git(name, args).toString();
+    let fork: string;
+    try {
+      fork = text(['merge-base', start, commit]).trim();
+    } catch {
+      throw new Error(`The commit does not build on ${base}.`);
+    }
+    const commits = Number(text(['rev-list', '--count', `${fork}..${commit}`]));
+    const rows = text(['diff', '--numstat', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', fork, commit]).split('\0').filter(Boolean);
+    const files = rows.map(row => row.split('\t')).map(([added, removed, file]) => ({ added: Number(added) || 0, removed: Number(removed) || 0, file: file ?? '' }));
+    // Commit messages become public with the commits, so the owner sees them too.
+    const messages = text(['log', '-z', '--format=%B', `${fork}..${commit}`]).split('\0').map(message => message.trim()).filter(Boolean);
+    return { github, branch, base, commit, title, body, commits, files, messages };
+  }
+
+  /** `gh` as the owner. It keeps its login to itself. */
+  async #github(args: string[]) {
+    const { stdout } = await run(this.#gh, args, {
+      env: { HOME: userInfo().homedir, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`, GH_PROMPT_DISABLED: '1' },
+      timeout: 30_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return JSON.parse(stdout);
+  }
+
+  /** The question for the owner. Names and the title come from an agent, so tricks in them are made visible. */
+  async question(facts: ReturnType<Publisher['facts']>) {
+    const { visibility, defaultBranchRef } = await this.#github(['repo', 'view', facts.github, '--json', 'visibility,defaultBranchRef']);
+    if (defaultBranchRef?.name === facts.branch) throw new Error('This server does not publish to the default branch.');
+    const open = String(visibility).toUpperCase() === 'PUBLIC';
+    const added = facts.files.reduce((sum, { added }) => sum + added, 0);
+    const removed = facts.files.reduce((sum, { removed }) => sum + removed, 0);
+    const names = facts.files.slice(0, 30).map(({ file, added, removed }) => `“${visible(file).replace(/\n/g, ' ⏎ ').slice(0, 160)}” (+${added} −${removed})`);
+    if (facts.files.length > 30) names.push(`and ${facts.files.length - 30} more files`);
+    // The page drops line breaks, so each fact is a sentence, and the agent's own words come last.
+    return [
+      `Publish to GitHub and open a draft pull request?`,
+      `Repository: ${facts.github}, ${open ? 'PUBLIC: anyone on the internet can read it' : String(visibility).toLowerCase()}.`,
+      `Branch: ${facts.branch}, into ${facts.base}.`,
+      `Commit: ${facts.commit.slice(0, 12)} (${facts.commits} ${facts.commits === 1 ? 'commit' : 'commits'}).`,
+      `Changes: ${facts.files.length} ${facts.files.length === 1 ? 'file' : 'files'}, +${added} −${removed} lines.`,
+      `Allow covers this commit only. No answer publishes nothing.`,
+      `Files: ${names.join(', ')}.`,
+      `The agent wrote the rest. Title ➜ ${plain(facts.title, 300)}`,
+      `Commit messages ➜ ${plain(facts.messages.join('\n'), 1200)}`,
+      facts.body ? `Description ➜ ${plain(facts.body, 3000)}` : `No description.`,
+    ].join(' ');
+  }
+
+  /**
+   * The tool an agent calls after pushing. It stops and waits for the owner in the chat.
+   * `resume` is the owner's answer, which only the signed-in owner's page can give.
+   */
+  async ask(input: { key: string; sessionId: string; project: Project; branch: string; title: string; body?: string; resume?: unknown; suspend?: (payload: unknown) => Promise<unknown> }) {
+    const { key, project, branch, title } = input;
+    const body = input.body?.trim() ?? '';
+    if (body.length > 3000) throw new Error('The description is longer than 3000 characters, so the owner could not see all of it. Make it shorter.');
+    const commit = this.take(input.sessionId, project.name, branch);
+    if (input.resume === undefined) {
+      if (!input.suspend) throw new Error('The owner cannot be asked from here, so nothing is published.');
+      const facts = this.facts(project, branch, commit, title, body);
+      const question = await this.question(facts);
+      shown.set(key, { sessionId: input.sessionId, name: project.name, github: facts.github, branch, base: facts.base, commit, title, body });
+      await input.suspend({ question, options: CHOICES });
+      return undefined;
+    }
+    const asked = shown.get(key);
+    shown.delete(key);
+    if (input.resume !== ALLOW) return { allowed: false, message: 'The owner did not allow it. Nothing was published. Do not ask again unless the owner tells you to.' };
+    if (!asked) return { allowed: false, message: 'The server restarted since the question, so the answer is not used. Nothing was published. Ask again.' };
+    if (asked.commit !== commit || asked.title !== title || asked.body !== body || asked.branch !== branch) {
+      return { allowed: false, message: `The branch moved after the question (${asked.commit} was shown, ${commit} is pushed now). Nothing was published. Ask again.` };
+    }
+    allowed.set(`${asked.github}\n${branch}`, { ...asked, until: Date.now() + LASTS });
+    return {
+      allowed: true,
+      commit,
+      message: `The owner allowed publishing ${commit}. Now call source_control_create_change_request with exactly this title, ${body ? 'exactly this body' : 'no body'} and headSha ${commit}. It opens a draft.`,
+    };
+  }
+
+  /** Pushes the allowed commit and opens the draft pull request. Called by Mastra's own pull request tool. */
+  async publish(input: { github: string; branch: string; base: string; title: string; body?: string }) {
+    const key = `${input.github}\n${input.branch}`;
+    const answer = allowed.get(key);
+    // Used once, whatever happens next.
+    allowed.delete(key);
+    const refuse = (why: string) => new Error(`${why} Nothing was published. Call pull_request_ask_owner first: only the owner can allow publishing.`);
+    if (!answer) throw refuse('The owner has not allowed this pull request.');
+    if (!(answer.until! > Date.now())) throw refuse("The owner's answer is older than ten minutes.");
+    if (answer.title !== input.title || answer.base !== input.base) throw refuse('The title or base branch is not the one the owner saw.');
+    if (answer.body !== (input.body?.trim() ?? '')) throw refuse('The description is not the one the owner saw.');
+    branchName(input.branch);
+    if (!REPOSITORY.test(input.github)) throw new Error('This project has no GitHub repository.');
+    // The outbox is read again: the branch must still be where the owner saw it.
+    const commit = this.take(answer.sessionId, answer.name, input.branch);
+    if (commit !== answer.commit) throw refuse(`The branch moved after the owner's answer (${answer.commit} was allowed, ${commit} is pushed now).`);
+    const remote = this.#remote(input.github);
+    const login = { home: true, env: { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: `!${this.#gh} auth git-credential` } };
+    const there = this.#git(answer.name, ['ls-remote', remote, `refs/heads/${input.branch}`], login).toString().split('\t')[0]?.trim();
+    if (there && there !== commit) {
+      let behind = false;
+      try {
+        this.#git(answer.name, ['merge-base', '--is-ancestor', there, commit]);
+        behind = true;
+      } catch {}
+      if (!behind) throw new Error(`GitHub already has a branch ${input.branch} with other commits. Nothing was published.`);
+    }
+    // A plain push of one commit to one branch: never forced, and Git refuses it if the branch moved meanwhile.
+    if (there !== commit) this.#git(answer.name, ['push', '--no-verify', '--porcelain', remote, `${commit}:refs/heads/${input.branch}`], login);
+    return this.#github([
+      'api', '--method', 'POST', `repos/${input.github}/pulls`,
+      '-f', `title=${input.title}`, '-f', `head=${input.branch}`, '-f', `base=${input.base}`, '-f', `body=${answer.body}`, '-F', 'draft=true',
+    ]);
+  }
+}
