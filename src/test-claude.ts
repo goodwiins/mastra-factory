@@ -4,10 +4,11 @@
  * With the owner's whole setup (memories, plugins, skills, connectors), each run begins with about
  * 66,000 tokens before it does anything. The checks are about the factory's gate, so they do not need it.
  */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const folder = mkdtempSync('/private/tmp/claude-501/s/377618959130/scratchpad/made-up-claude-');
+const folder = mkdtempSync(join(realpathSync(tmpdir()), 'made-up-claude-'));
 const log = join(folder, 'started.log');
 const script = (name: string, text: string) => {
   const path = join(folder, name);

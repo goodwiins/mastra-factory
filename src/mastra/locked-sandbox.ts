@@ -9,13 +9,16 @@
  * `git push` goes to the session's own outbox, a Git folder outside the session folder that no
  * other session can write. Nothing leaves this Mac from there: publish.ts does that, and asks first.
  *
- * The owner can open one real project folder to one session with real-files.py. Agents cannot:
- * the switch is a file outside everything they can write, read again for every command.
+ * The owner can open one real project folder to one session by writing real-files.json in the data folder
+ * (see `openedFolder` for what is in it). Agents cannot: that file is outside everything they can write,
+ * and it is read again for every command.
  */
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { userInfo } from 'node:os';
 import { join } from 'node:path';
+import { finished } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 import { FactorySandbox, LocalSandbox } from '@mastra/core/workspace';
@@ -23,7 +26,16 @@ import type { FactorySandboxContext } from '@mastra/core/workspace';
 
 import { withCloneTemplate } from './clone-template.js';
 
-export type LocalProject = { name: string; path: string; base?: string };
+export type LocalProject = { name: string; path: string; base?: string; github?: string };
+/** How to reach GitHub, and the limits. Tests give their own. */
+export type Downloads = { remote?: (github: string) => string; every?: number; patience?: number; longest?: number };
+
+/** A project is downloaded at most this often, whether that works or not. */
+const EVERY = 5 * 60_000;
+/** A session waits this long for a download, then starts with what is there. The download may still finish for the next one. */
+const PATIENCE = 20_000;
+const LONGEST = 120_000;
+const downloads = new Map<string, { at: number; done: Promise<boolean> }>();
 
 const SYSTEM = ['/System', '/usr', '/bin', '/sbin', '/Library', '/opt/homebrew', '/private/etc', '/private/var/db', '/dev'];
 const quote = (path: string) => JSON.stringify(path);
@@ -48,10 +60,14 @@ function prepare(folder: string, work: () => Promise<void>) {
 /**
  * Keep Git's branch names and object ids together. Git sees both packed and loose refs. Use
  * origin when present and fall back to local heads for projects with no remote-tracking refs.
- * The mirror borrows objects from the project; only changed branches need a fetch.
+ * What `download` brought is used where it is newer. The mirror borrows objects from the project,
+ * so only the names of changed branches are written.
+ *
+ * With `after`, preparation that has already begun does not count, because it may have missed a download.
  */
-export function mirror(data: string, { name, path }: LocalProject) {
+export async function mirror(data: string, { name, path }: LocalProject, after = false) {
   const folder = join(data, 'mirrors', `${name}.git`);
+  if (after) await preparing.get(folder)?.catch(() => {});
   return prepare(folder, async () => {
     const source = realpathSync(join(path, '.git'));
     if (!existsSync(join(folder, 'HEAD'))) {
@@ -67,18 +83,147 @@ export function mirror(data: string, { name, path }: LocalProject) {
     const objects = join(source, 'objects') + '\n';
     if (!existsSync(alternate) || readFileSync(alternate, 'utf8') !== objects) writeFileSync(alternate, objects);
 
-    const heads = (dir: string) => git('-C', dir, 'for-each-ref', '--format=%(refname:strip=2) %(objectname)', 'refs/heads/');
-    const [remote, current] = await Promise.all([
-      git('-C', source, 'for-each-ref', '--format=%(refname:strip=3) %(objectname)', 'refs/remotes/origin/'),
-      heads(folder),
+    const [remote, current, fresh] = await Promise.all([
+      branches(source, 'refs/remotes/origin/'),
+      branches(folder, 'refs/heads/'),
+      branches(folder, 'refs/fresh/'),
     ]);
-    // origin/HEAD is a symbolic alias. Never prune refs/pull/* that a review is using.
-    const wanted = remote ? remote.replace(/^HEAD .*\n/gm, '') : await heads(source);
-    if (current === wanted) return;
-    const from = remote ? 'refs/remotes/origin/*' : 'refs/heads/*';
-    if (/^HEAD /m.test(current)) await git('-C', folder, 'update-ref', '--no-deref', '-d', 'refs/heads/HEAD');
-    await git('-C', folder, 'fetch', '-q', '--prune', '--no-tags', '--no-auto-gc', source, `+${from}:refs/heads/*`, '^refs/remotes/origin/HEAD');
+    // origin/HEAD is a symbolic alias, and earlier runs copied it as a branch named HEAD.
+    const online = remote.size > 0;
+    remote.delete('HEAD');
+    const known = online ? remote : await branches(source, 'refs/heads/');
+    try {
+      await move(folder, current, await newest(folder, known, fresh));
+    } catch (error) {
+      if (!fresh.size) throw error;
+      console.warn(`[mirror] ${name}: the newest download could not be used, so sessions start from the project folder's own origin. ${reasonOf(error)}`);
+      await move(folder, await branches(folder, 'refs/heads/'), known);
+    }
   });
+}
+
+/**
+ * Makes the mirror's branches what is wanted. Only refs/heads is written: refs/pull/* can be in use by a review.
+ * A branch that stays never disappears in between, not even for a session that clones right now.
+ */
+async function move(folder: string, current: Map<string, string>, wanted: Map<string, string>) {
+  const gone = [...current.keys()].filter(branch => !wanted.has(branch));
+  const moved = [...wanted].filter(([branch, commit]) => current.get(branch) !== commit);
+  // Old names go first, because `a` and `a/b` exclude each other.
+  await write(folder, gone.map(branch => `option no-deref\ndelete refs/heads/${branch}\n`));
+  await write(folder, moved.map(([branch, commit]) => `update refs/heads/${branch} ${commit}\n`));
+}
+
+/** Why Git failed, on one line and without any login in an address. */
+function reasonOf(error: unknown) {
+  const { stderr, message, killed } = error as { stderr?: string | Buffer; message?: string; killed?: boolean };
+  const lines = String(stderr ?? '').trim().split('\n');
+  const said = killed ? 'It took too long.' : (lines.find(line => /^(fatal|error):/.test(line)) ?? lines[0]) || String(message ?? error).split('\n')[0]!;
+  return said.replace(/\/\/[^/@\s]*@/g, '//');
+}
+
+/** A folder's branches under one place, with the commit of each. */
+async function branches(folder: string, where: string) {
+  const depth = where.split('/').length - 1;
+  const rows = (await git('-C', folder, 'for-each-ref', `--format=%(refname:strip=${depth}) %(objectname)`, where)).split('\n').filter(Boolean);
+  return new Map(rows.map(row => row.split(' ') as [string, string]));
+}
+
+/** Another write to the same Git folder is short, so wait for it. By default Git gives up after a tenth of a second. */
+const PATIENT = ['-c', 'core.filesRefLockTimeout=5000', '-c', 'reftable.lockTimeout=5000'];
+
+/** Changes branches of the mirror, all of them or none. */
+async function write(folder: string, lines: string[]) {
+  if (!lines.length) return;
+  const child = run('/usr/bin/git', ['--git-dir', folder, ...PATIENT, 'update-ref', '--stdin'], { timeout: 60_000 });
+  const stdin = child.child.stdin!;
+  const written = finished(stdin);
+  // Names are read as latin1 above, which keeps every byte as it is.
+  stdin.end(Buffer.from(lines.join(''), 'latin1'));
+  await Promise.all([child, written]);
+}
+
+/**
+ * The project folder's branches, moved on to what `download` left under refs/fresh. The owner's folder can know
+ * newer commits, after a fetch or push of their own, so for each branch the newer one counts.
+ */
+async function newest(folder: string, known: Map<string, string>, fresh: Map<string, string>) {
+  const wanted = new Map(known);
+  const names = [...known.keys()];
+  const both: [branch: string, mine: string, theirs: string][] = [];
+  for (const [branch, theirs] of fresh) {
+    const mine = known.get(branch);
+    if (mine === theirs) continue;
+    if (mine) both.push([branch, mine, theirs]);
+    // Git cannot hold both `a` and `a/b`. One old name must not keep all the others from moving.
+    else if (!names.some(name => name.startsWith(`${branch}/`) || branch.startsWith(`${name}/`))) wanted.set(branch, theirs);
+  }
+  if (!both.length) return wanted;
+  const ids = [...new Set(both.flatMap(([, mine, theirs]) => [mine, theirs]))];
+  const dates = new Map<string, number>();
+  for (let i = 0; i < ids.length; i += 1000) {
+    const rows = (await git('--git-dir', folder, 'log', '--no-walk=unsorted', '--format=%H %ct', ...ids.slice(i, i + 1000))).split('\n').filter(Boolean);
+    for (const row of rows) dates.set(row.split(' ')[0]!, Number(row.split(' ')[1]));
+  }
+  for (const [branch, mine, theirs] of both) {
+    if (dates.get(mine)! > dates.get(theirs)!) {
+      const behind = await git('--git-dir', folder, 'merge-base', '--is-ancestor', mine, theirs).then(() => true, () => false);
+      if (!behind) continue;
+    }
+    wanted.set(branch, theirs);
+  }
+  return wanted;
+}
+
+/**
+ * Downloads a project's branches from GitHub into the mirror, at most once every few minutes. True when that
+ * worked in time. It never throws: without a network or a login the session starts from what is there.
+ *
+ * Nothing goes into the owner's project folder. A download there would also move the `origin/...` that the
+ * owner's own `git push --force-with-lease` relies on. The branches wait under refs/fresh, a place of this server,
+ * so the `+` and `--prune` below touch no branch of anybody else.
+ *
+ * The login is the owner's `gh`, as for a push in publish.ts. Git asks for it over a pipe, and it is written nowhere,
+ * so a session, which can read the mirror, finds none there.
+ */
+export async function download(data: string, { name, github }: LocalProject, options: Downloads = {}): Promise<boolean> {
+  if (!github) return false;
+  const folder = join(data, 'mirrors', `${name}.git`);
+  const last = downloads.get(folder);
+  const fetch = async () => {
+    const url = (options.remote ?? (repository => `https://github.com/${repository}.git`))(github);
+    const settings = ['core.hooksPath=/dev/null', 'protocol.ext.allow=never', 'credential.helper=', 'credential.helper=!gh auth git-credential'].flatMap(setting => ['-c', setting]);
+    try {
+      await run(
+        '/usr/bin/git',
+        ['--git-dir', folder, ...PATIENT, ...settings, 'fetch', '-q', '--prune', '--no-tags', '--no-auto-gc', '--no-write-fetch-head', '--no-recurse-submodules', url, '+refs/heads/*:refs/fresh/*'],
+        {
+          env: {
+            PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+            HOME: userInfo().homedir,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_TERMINAL_PROMPT: '0',
+            GH_PROMPT_DISABLED: '1',
+          },
+          timeout: options.longest ?? LONGEST,
+        },
+      );
+      return true;
+    } catch (error) {
+      console.warn(`[mirror] ${name}: the newest commits could not be downloaded, so sessions start from the last ones known here. ${reasonOf(error)}`);
+      return false;
+    }
+  };
+  const due = !last || Date.now() - last.at >= (options.every ?? EVERY);
+  const { done } = due ? { done: fetch() } : last;
+  if (due) downloads.set(folder, { at: Date.now(), done });
+  let timer: NodeJS.Timeout | undefined;
+  const patience = new Promise<'late'>(resolve => (timer = setTimeout(resolve, options.patience ?? PATIENCE, 'late')));
+  const result = await Promise.race([done, patience]);
+  clearTimeout(timer);
+  if (result === 'late') console.warn(`[mirror] ${name}: the download takes long, so this session starts from the last commits known here.`);
+  return result === true;
 }
 
 /**
@@ -232,9 +377,11 @@ export class LockedSandbox extends FactorySandbox<Record<string, never>> {
   readonly provider = 'local';
   readonly #data: string;
   readonly #projects: () => LocalProject[];
+  readonly #downloads?: Downloads;
 
-  constructor(options: { data: string; projects: () => LocalProject[] }) {
+  constructor(options: { data: string; projects: () => LocalProject[]; downloads?: Downloads }) {
     super();
+    this.#downloads = options.downloads;
     this.#data = options.data;
     this.#projects = options.projects;
   }
@@ -285,7 +432,15 @@ export class LockedSandbox extends FactorySandbox<Record<string, never>> {
       const mirrors = await Promise.all(projects.map(async project => {
         const { name, base } = project;
         const directory = join(workingDirectory, name);
-        const path = await mirror(this.#data, project);
+        let path = await mirror(this.#data, project);
+        // Factory clones only after this, so the clone gets what the download brings.
+        if (await download(this.#data, project, this.#downloads)) {
+          try {
+            path = await mirror(this.#data, project, true);
+          } catch (error) {
+            console.warn(`[mirror] ${name}: this session starts without the newest commits. ${reasonOf(error)}`);
+          }
+        }
         checkouts.set(directory, { name, url: localCloneUrl(name), mirror: path, base });
         // Only a new environment checkout needs a first snapshot. Build it while the
         // other mirrors, outboxes and setup probes run. The clone shares the same lease.

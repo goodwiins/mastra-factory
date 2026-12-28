@@ -366,7 +366,12 @@ export class Publisher {
     ]);
     // Checked here too, so that another pull request is never taken for this one.
     const existing = open.find(({ head, base }) => head.ref === input.branch && base.ref === input.base);
-    if (existing) return existing;
+    if (existing) {
+      // For some seconds after a push, GitHub can still show the old commit on the pull request. Mastra would take that
+      // for a wrong commit and try to close it. The branch itself is right at once, so that is what counts.
+      const now = (await this.#git(answer.name, ['ls-remote', remote, `refs/heads/${input.branch}`], login)).toString().split('\t')[0]?.trim();
+      return now === commit ? { ...existing, head: { ...existing.head, sha: commit } } : existing;
+    }
     return this.#github([
       'api', '--method', 'POST', `repos/${input.github}/pulls`,
       '-f', `title=${input.title}`, '-f', `head=${input.branch}`, '-f', `base=${input.base}`, '-f', `body=${answer.body}`, '-F', 'draft=true',

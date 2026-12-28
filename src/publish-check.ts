@@ -1,12 +1,12 @@
 /**
  * Checks pushing to the outbox and publishing with the owner's Allow.
- * Everything is made up: a project under the scratch folder, a local Git folder standing in for
+ * Everything is made up: a project in the temporary folder, a local Git folder standing in for
  * GitHub, and a stand-in `gh` script. No network, no real repository.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { LockedSandbox, localCloneUrl, outboxOf } from './mastra/locked-sandbox.js';
 import { ALLOW, Publisher, branchName } from './mastra/publish.js';
@@ -28,6 +28,7 @@ writeFileSync(kind, 'PUBLIC');
 writeFileSync(calls, '');
 // The stand-in `gh`: answers the three calls the server makes, and writes down every call.
 // Like GitHub, it lists the pull request once it is open, and refuses to open a second one.
+// Right after a push, GitHub still lists it with the commit from before, and so does this.
 const gh = join(T, 'gh');
 writeFileSync(gh, `#!/bin/sh
 echo "$*" >> ${calls}
@@ -36,7 +37,7 @@ case "$1 $2" in
   "api --method") sha=$(/usr/bin/git --git-dir ${hub} rev-parse refs/heads/factory/test)
     if [ "$3" = GET ] && [ ! -e ${opened} ]; then echo "[]"; exit 0; fi
     if [ "$3" = POST ] && [ -e ${opened} ]; then echo "HTTP 422" >&2; exit 1; fi
-    if [ "$3" = GET ]; then echo "["; fi
+    if [ "$3" = GET ]; then echo "["; sha=$(/usr/bin/git --git-dir ${hub} rev-parse refs/heads/factory/test~1); fi
     echo "{\\"number\\":7,\\"title\\":\\"t\\",\\"html_url\\":\\"https://github.invalid/made-up/sample/pull/7\\",\\"user\\":{\\"login\\":\\"owner\\"},\\"assignees\\":[],\\"requested_reviewers\\":[],\\"labels\\":[],\\"body\\":\\"\\",\\"state\\":\\"open\\",\\"draft\\":true,\\"base\\":{\\"ref\\":\\"main\\"},\\"head\\":{\\"ref\\":\\"factory/test\\",\\"sha\\":\\"$sha\\"},\\"created_at\\":\\"x\\",\\"updated_at\\":\\"x\\"}"
     if [ "$3" = GET ]; then echo "]"; else touch ${opened}; fi;;
   *) exit 1;;
@@ -59,7 +60,8 @@ const fails = async (name: string, act: () => unknown, text: RegExp) => {
 };
 
 const projects = () => [{ name: 'sample', path: project, base: 'main', github: 'made-up/sample' }];
-const boxes = new LockedSandbox({ data, projects });
+// The made-up project has no page on GitHub, so nothing is asked there.
+const boxes = new LockedSandbox({ data, projects, downloads: { remote: () => join(T, 'nowhere.git') } });
 const start = async (sessionId: string) => {
   const box = boxes.create({ sessionId } as never);
   await box.start();
@@ -127,6 +129,9 @@ const there = () => { try { return execFileSync('/usr/bin/git', ['--git-dir', hu
 const posts = () => readFileSync(calls, 'utf8').split('\n').filter(line => line.startsWith('api --method POST ')).length;
 const sample = projects()[0]!;
 let count = 0;
+// The page sends the label of the choice as it is, and Mastra hands it to the tool unchanged. So the bare label is
+// what `resume` really holds. "User answered: Allow once" is what the built-in `ask_user` tells the model afterwards,
+// so here it must not count.
 const ask = async (title: string, body?: string) => {
   const key = `k${++count}`;
   let question = '';

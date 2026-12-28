@@ -276,6 +276,16 @@ export class SweFactory implements FactoryIntegration {
     return found;
   }
 
+  /** Whose session this is, and what it is about: its card's title, or its own. */
+  async about(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return undefined;
+    const { orgId, userId, factoryProjectId } = session;
+    const cards = factoryProjectId ? await this.#context?.runtime?.workItems?.list({ orgId, factoryProjectId }) : undefined;
+    const card = cards?.find(({ sessions }) => Object.values(sessions).some(one => one.sessionId === sessionId));
+    return { orgId, userId, title: card?.title ?? session.title ?? session.branch };
+  }
+
   projects(): Profile[] {
     // HOME is this server's own folder, so ask the system for the owner's.
     return this.#folders.map(project => ({ ...project, path: project.path.replace(/^~(?=\/)/, userInfo().homedir) }));
