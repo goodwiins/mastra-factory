@@ -26,7 +26,7 @@ const run = async (cards: unknown[]) => {
   try { engine.issues(); } catch (error) { before = (error as Error).message; }
   const made = async (input: any) => ({ id: 'x', ...input });
   engine.routes({
-    runtime: { workItems: { list: async () => cards, upsert: () => ok('no card is written', false), delete: () => ok('no card is deleted', false) } },
+    runtime: { workItems: { listShared: async () => cards, upsert: () => ok('no card is written', false), delete: () => ok('no card is deleted', false) } },
     storage: {
       projects: { list: async () => [], create: made },
       sourceControl: {

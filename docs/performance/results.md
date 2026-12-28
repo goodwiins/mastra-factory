@@ -2,7 +2,7 @@
 
 **The update met the 2× target in all 12 locked-session tests for the Git question, both full-access chats that read the board, and the delayed PR handoff.** A plain full-access reply took about the same time. There is no measured speedup for delivery of completed work.
 
-**Staged only.** The original server stayed online. Two open runs had two unanswered owner calls when checked. Editing the watched source can drop those questions. The [read-only installation check](install.mjs) correctly deferred the update. The offline tests and build passed. Server checks were signed out and used disposable storage. Follow the [idle-window rollout and rollback](rollout.md) before using the [tested patch](changes.patch).
+**Measurement scope.** These timings came from the isolated performance patch before the automatic PR merge feature landed. The current source combines both changes. The original numbers remain a record of that comparison. Merging the code and updating the running Factory are separate steps. See the [rollout and rollback procedure](rollout.md).
 
 [Reproduction and controls](method.md) · [Offline checks](measurements/checks.txt) · [All timed metrics](measurements/summary.csv) · [Raw observations](measurements/) · [Original audit](audit.md)
 
@@ -38,7 +38,7 @@ We asked for the current commit. Timing starts at sandbox construction and ends 
 
 **The biggest resume gain came from fixing lost work.** The original origin check saw a rewritten local URL. Factory treated that as a different repository and replaced the checkout. A disposable reproduction lost unpublished work. The update compares the stored origin, preserves matching workspaces and refuses a populated mismatched checkout. Across these 50 measured resumes, clone calls fell from 75 to zero. The [upgrade regression](resume-check.mjs) preserved the branch, unpublished commit, staged and unstaged edits and untracked draft in each of two repositories created by the original app.
 
-The [sandbox](../../.data/performance-20261227/new/src/mastra/locked-sandbox.ts) now prepares only linked mirrors, compares branch names and object IDs, and shares simultaneous preparation. Changed refs still fetch and prune. A [validated shallow template](../../.data/performance-20261227/new/src/mastra/clone-template.ts) supplies independent object stores. The two SWE Factory clones can overlap. Git skips a rescan only for a fresh clone with the exact fetched commit already checked out.
+The [sandbox](../../src/mastra/locked-sandbox.ts) now prepares only linked mirrors, compares branch names and object IDs, and shares simultaneous preparation. Changed refs still fetch and prune. A [validated shallow template](../../src/mastra/clone-template.ts) supplies independent object stores. The two SWE Factory clones can overlap. Git skips a rescan only for a fresh clone with the exact fetched commit already checked out.
 
 ### What the checkout contributes
 
@@ -91,7 +91,7 @@ A separate zero-delay timer scheduled at setup took 225.7–277.0 ms at the medi
 
 The [delayed test](measurements/operations.json) spread 25 builder reports over a real 120-second sweep, with a 40 ms simulated lookup and PR visibility after one second. Both versions delivered one kickoff per card, all 25 in each arm. The updated code used 50 lookups instead of 75. Its short retry avoided the wait for the next sweep. The [immediate control](measurements/visible.json) delivered all 100 kickoffs per arm and saved 6 ms at the median. Halving the original 72 ms would require 36 ms, less than the 40 ms lookup itself.
 
-Factory wrote the queue entry and dispatched the review. Timing ends when a test reviewer receives the first instruction. The [recovery sweep](../../.data/performance-20261227/new/src/mastra/review.ts) uses three workers, checks current ownership and revisions, reads six PRs once each instead of twice, and did zero PR lookups on 25 approved-card sweeps. Tests cover delayed visibility, changed heads, owner moves, same-millisecond visits, restarts and the review limit.
+Factory wrote the queue entry and dispatched the review. Timing ends when a test reviewer receives the first instruction. The [recovery sweep](../../src/mastra/review.ts) uses three workers, checks current ownership and revisions, reads six PRs once each instead of twice, and did zero PR lookups on 25 approved-card sweeps. Tests cover delayed visibility, changed heads, owner moves, same-millisecond visits, restarts and the review limit.
 
 ## Responsiveness during managed Git publishing
 
@@ -105,7 +105,7 @@ Factory wrote the queue entry and dispatched the review. Timing ends when a test
 
 [25 pairs per row](measurements/operations.json). A local pre-receive hook waited 250 ms while a separate client made an unrelated request. The updated process could respond during the push. The draft itself still waits for Git. The 250 ms delay alone exceeds the 211 ms target for the entire publish step. No GitHub writes occurred. These timings cover the managed publisher. A full-access CLI push takes a separate route.
 
-The [publisher](../../.data/performance-20261227/new/src/mastra/publish.ts) imports and strictly validates objects before asking. Deny consumes the question immediately. Allow rechecks the request and commit. Publishing consumes approval once, rechecks expiry and the tip, and serializes pushes to the same branch. Ratios above 100× are omitted to keep the focus on absolute latency.
+The [publisher](../../src/mastra/publish.ts) imports and strictly validates objects before asking. Deny consumes the question immediately. Allow rechecks the request and commit. Publishing consumes approval once, rechecks expiry and the tip, and serializes pushes to the same branch. Ratios above 100× are omitted to keep the focus on absolute latency.
 
 ## Tool dispatch
 
@@ -123,9 +123,9 @@ The [publisher](../../.data/performance-20261227/new/src/mastra/publish.ts) impo
 
 There were 100 samples per row. In the [continuous conversation](measurements/tools.json), both versions returned all 707 tool results and handled 101 isolated permission requests including warm-up. The original bridge sometimes split later groups because old timers were still running. The update needed 404 turns, down from 763. The 25 ms spread gave essentially the same median in that run.
 
-The [idle control](measurements/quiet.json) waited 180 ms outside the timer for each group. Both versions then needed 404 turns. The [updated bridge](../../.data/performance-20261227/new/src/mastra/claude-code.ts) used a single 20 ms timer, with one 12 ms extension for a group. Permission questions went separately. A [longer run](measurements/stress.json) returned 2,807 tool results and handled 401 questions in 1,604 turns. A separate mixed test matched 50 concurrent permission answers to the right actions alongside 50 ordinary tool results. The owner’s actual response time is excluded.
+The [idle control](measurements/quiet.json) waited 180 ms outside the timer for each group. Both versions then needed 404 turns. The [updated bridge](../../src/mastra/claude-code.ts) used a single 20 ms timer, with one 12 ms extension for a group. Permission questions went separately. A [longer run](measurements/stress.json) returned 2,807 tool results and handled 401 questions in 1,604 turns. A separate mixed test matched 50 concurrent permission answers to the right actions alongside 50 ordinary tool results. The owner’s actual response time is excluded.
 
-The [old-job poll](../../.data/performance-20261227/new/src/mastra/swe-factory.ts) took 1.17 / 1.31 ms before and 0.0538 / 0.0709 ms after. The [filter test](measurements/jobs.json) returned the same 26 issues out of 240 cards without changing the cache. This meets 2× but saves only about 1 ms every 15 seconds.
+The [old-job poll](../../src/mastra/swe-factory.ts) took 1.17 / 1.31 ms before and 0.0538 / 0.0709 ms after. The [filter test](measurements/jobs.json) returned the same 26 issues out of 240 cards without changing the cache. This meets 2× but saves only about 1 ms every 15 seconds.
 
 ## End-to-end delivery
 

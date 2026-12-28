@@ -5,6 +5,7 @@
  */
 import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { mock } from 'node:test';
 import { join } from 'node:path';
 
 import { RequestContext } from '@mastra/core/request-context';
@@ -35,8 +36,12 @@ const row = (number: number, branch: string, sha: string, more: object = {}) => 
   created_at: '2026-01-01T00:00:00Z', updated_at: new Date().toISOString(), ...more,
 });
 let rows: any[] = [], asked = 0, down = 0;
+const lookups: string[] = [];
+let duringLookup: ((branch: string) => Promise<void>) | undefined;
 const find = async (github: string, branch: string) => {
   asked++;
+  lookups.push(branch);
+  await duringLookup?.(branch);
   if (down-- > 0) throw new Error('GitHub did not answer.');
   return github === GITHUB ? pickOpen(rows, branch) : undefined;
 };
@@ -179,6 +184,11 @@ ok('nor for an unknown pull request', !(await engine.approved('github:11:pull-re
 ok('both reviews are kept on this Mac', reviews.list({ sourceId: GITHUB, pullRequestId: '7' }).map(one => one.state).join() === 'changes-requested,approved' && readdirSync(join(data, 'reviews')).length === 1);
 ok('nothing was written to GitHub', published.length === 0, published);
 
+lookups.length = 0;
+await engine.retry();
+await engine.retry();
+ok('an approved card does not poll GitHub again', lookups.length === 0, lookups);
+
 // A later round must not review what the pull request was before.
 await human(card.id, 'execute');
 builder = await start(card.id, 'work', BRANCH);
@@ -255,13 +265,116 @@ await queued();
 await engine.retry();
 ok('nor while GitHub is away', (await stage()) === 'execute');
 down = 0;
+lookups.length = 0;
 await engine.retry();
+ok('successful recovery reads the matching branch once', lookups.filter(b => b === 'factory/linear-card-6').length === 1, lookups);
 ok('a stuck card goes to Review by itself', (await stage()) === 'pr-review' && (await at(stuck.id)).metadata?.openPullRequestNumber === 12);
 ok('and one review starts there', (await queued()).split(',').filter(one => /factory-review/.test(one)).length === 1);
 await human(stuck.id, 'execute');
 await queued();
 await engine.retry();
 ok('a card that the owner moved back stays there', (await stage()) === 'execute');
+
+// GitHub may accept the pull request before its list endpoint shows it.
+const visible = await newCard('Slow to show up', 'factory/visible');
+rows = [];
+let hits = 0;
+duringLookup = async branch => {
+  if (branch === 'factory/visible' && ++hits === 2) rows = [row(17, branch, second)];
+};
+await report(visible.id, visible, 'review', { reason: 'Just opened.' });
+duringLookup = undefined;
+ok('a delayed PR is attached on a short retry without waiting for the sweep', hits === 2 && (await at(visible.id)).stages[0] === 'pr-review', hits);
+await queued();
+
+// Simulate both writes landing in one millisecond, as permitted by Mastra.
+const equal = await newCard('Same timestamp', 'factory/equal');
+rows = [];
+await report(equal.id, equal, 'review', {reason: 'Done.'}, plain);
+const same = await at(equal.id);
+const entered = same.stageHistory.filter(e => e.stage === 'execute').at(-1)!.enteredAt;
+const metadata = { phaseOutcome: { ...(same.metadata?.phaseOutcome as object), at: entered } };
+await cards.update({orgId, id: same.id, userId, expectedRevision: same.revision, patch: { metadata }});
+rows = [row(18, 'factory/equal', second)];
+await Promise.all([engine.retry(), engine.retry()]);
+ok('a report in the entry millisecond is recovered once', (await at(equal.id)).stages[0] === 'pr-review' &&
+  (await queued()).split(',').filter(one => /factory-review/.test(one)).length === 1);
+
+// A manual round trip must not revive a previous report, even at clock resolution.
+const roundTrip = await newCard('Previous visit', 'factory/previous');
+mock.timers.enable({ apis: ['Date'], now: Date.now() + 10 });
+try {
+  await report(roundTrip.id, roundTrip, 'review', {reason: 'Done.'}, plain);
+  const left = await human(roundTrip.id, 'planning');
+  const back = await human(roundTrip.id, 'execute');
+  const current = await at(roundTrip.id);
+  const stamp = (current.metadata?.phaseOutcome as { at: string } | undefined)?.at;
+  const visit = current.stageHistory.filter(e => e.stage === 'execute').at(-1);
+  ok('the owner entered the same stage in the millisecond of the previous report',
+    left.status === 'accepted' && back.status === 'accepted' && !!stamp && stamp === visit?.enteredAt,
+    { stamp, visit });
+} finally {
+  mock.timers.reset();
+}
+rows = [row(20, 'factory/previous', second)];
+await queued();
+await engine.retry();
+ok('an owner re-entry in the report millisecond does not revive a prior visit',
+  (await at(roundTrip.id)).stages[0] === 'execute' && !lent.has(20));
+await end(roundTrip);
+ok('a late run-end also respects the owner re-entry', (await at(roundTrip.id)).stages[0] === 'execute' && !lent.has(20));
+
+// The owner's move is newer than the report, even if it happened while GitHub answered.
+const movedDuring = await newCard('Owner intervenes', 'factory/moved');
+rows = [];
+await report(movedDuring.id, movedDuring, 'review', {reason: 'Done.'}, plain);
+rows = [row(19, 'factory/moved', second)];
+duringLookup = async branch => {
+  if (branch !== 'factory/moved') return;
+  duringLookup = undefined;
+  const result = await human(movedDuring.id, 'planning');
+  ok('the owner moved it during the lookup', result.status === 'accepted', result);
+};
+await engine.retry();
+duringLookup = undefined;
+const saved = await at(movedDuring.id);
+ok('recovery yields to the owner without attaching a stale PR', saved.stages[0] === 'planning' && !saved.metadata?.openPullRequestNumber && !lent.has(19));
+await queued();
+
+// A new run taking over the same phase invalidates the previous binding's report.
+const replaced = await newCard('Reassigned', 'factory/reassigned');
+await report(replaced.id, replaced, 'review', { reason: 'Done.' }, plain);
+await start(replaced.id, 'work', 'factory/reassigned');
+rows = [row(21, 'factory/reassigned', second)];
+await engine.retry();
+ok('recovery ignores an outcome from a previous binding', (await at(replaced.id)).stages[0] === 'execute' && !lent.has(21));
+await queued();
+
+// A slow lookup should not serialize an entire sweep or fan out into one request per card.
+const burst = [];
+rows = [];
+for (let i = 0; i < 6; i++) {
+  const branch = 'factory/burst-' + i;
+  const job = await newCard('Burst ' + i, branch);
+  await report(job.id, job, 'review', {reason: 'Done.'}, plain);
+  burst.push(job.id);
+  rows.push(row(30 + i, branch, second));
+}
+await queued();
+let concurrent = 0, peak = 0, total = 0;
+duringLookup = async branch => {
+  if (!branch.startsWith('factory/burst-')) return;
+  total++;
+  peak = Math.max(peak, ++concurrent);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  concurrent--;
+};
+await Promise.all([engine.retry(), engine.retry()]);
+duringLookup = undefined;
+const recovered = await Promise.all(burst.map(at));
+ok('bounded recovery runs multiple lookups, at most three, once per waiting card', peak > 1 && peak <= 3 && total === 6, {peak,total});
+ok('six waiting cards queue exactly six reviews', recovered.every(item => item.stages[0] === 'pr-review') &&
+  (await queued()).split(',').filter(one => /factory-review/.test(one)).length === 6);
 
 // The loop has an end.
 rows = [row(7, BRANCH, second)];

@@ -4,7 +4,7 @@
  * Each factory gets its own projects as repositories. The SWE Factory engine that worked on them
  * before is retired. Its old jobs stay as cards, and nothing here reads the engine any more.
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,7 +17,7 @@ import { z } from 'zod';
 
 import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
-import { lendCommit, localCloneUrl } from './locked-sandbox.js';
+import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { markReady, mergeFacts, squashMerge } from './github-merge.js';
 import { Merger } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
@@ -156,10 +156,25 @@ export class SweFactory implements FactoryIntegration {
     removeRequestedReviewers: refuse,
   };
 
+  /** Full-access builders can finish without ever starting a locked checkout. */
+  async lendForReview(name: string, number: number, head: string) {
+    const project = this.projects().find(entry => entry.name === name);
+    if (!project) throw new Error('This server no longer has this project.');
+    // Lending an exact commit needs access to the objects, not a refresh of every
+    // branch. Join the setup or prepare it now if the mirror is missing or moved.
+    const folder = join(this.#data, 'mirrors', name + '.git');
+    const objects = join(realpathSync(join(project.path, '.git')), 'objects');
+    const alternate = join(folder, 'objects/info/alternates');
+    if (!existsSync(join(folder, 'HEAD')) || !existsSync(alternate) || readFileSync(alternate, 'utf8') !== objects + '\n') {
+      await mirror(this.#data, project);
+    }
+    await lendCommit(this.#data, name, number, head);
+  }
+
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
-      lend: async (name, { number, headSha }) => lendCommit(this.#data, name, number, headSha),
+      lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
       projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
       find: openPullRequest,
     });
@@ -391,7 +406,7 @@ export class SweFactory implements FactoryIntegration {
     if (!cards) throw new Error('The board is not ready.');
     const issues = new Set<string>();
     for (const { orgId, factoryProjectId } of places) {
-      for (const { board, externalSource, metadata } of await cards.list({ orgId, factoryProjectId })) {
+      for (const { board, externalSource, metadata } of await cards.listShared({ orgId, factoryProjectId })) {
         const issue = metadata?.issue;
         if (externalSource?.integrationId === this.id && board !== OLD_JOBS && typeof issue === 'string') issues.add(issue);
       }
