@@ -1,0 +1,96 @@
+Mastra Factory isolated verification, 2026-12-27 UTC
+Before and after file hashes are in ../files.json. All 12 source and test paths
+matched the submitted versions in the build copy and the staged update.
+
+Offline regression suite
+node docs/performance/check.mjs
+
+PASS installer defers for active agents, runs, starts, decisions, sessions and unanswered tools
+PASS installer blocks live ports and drift, applies, verifies snapshots, reverses and recovers mid-write
+
+> template-factory-self-hosted@1.0.0 check [temporary checkout]
+> tsc --noEmit
+
+PASS two original checkouts replaced in disposable control. Updated resume kept both heads, branches, staged and unstaged edits, and drafts.
+PASS sandbox-start 6
+PASS review 52
+PASS review-git 12
+PASS old-jobs 4
+PASS publish 87
+PASS bridge-batch 2
+PASS github-app 36
+PASS risk 744 rows, 157 in auto mode and 8 question checks, 0 failed
+PASS outgoing 53 rows, 0 failed
+PASS always 83 rows, 0 failed
+PASS gate 16
+PASS mixed bridge 50 tool results and 50 isolated owner choices
+
+Build and server smoke checks
+The isolated copy ran pnpm run build, pnpm run start and pnpm run dev in that
+order. The build used the offline local package cache with lifecycle scripts
+disabled. Both server runs used private scratch storage, new random secrets,
+no GitHub or Linear credentials, sign-up disabled and temporary loopback ports.
+The checks used signed-out endpoints. They did not open a production session.
+
+build status 0
+isolated start, HTTP 401 bridge 401 fresh storage 806912
+temporary listeners closed
+isolated dev, HTTP 401 bridge 401 fresh storage 806912
+temporary listeners closed
+Built source file hashes match all twelve staged files
+
+The initial test on empty storage warned about pending Factory migrations
+and the missing Better Auth member table. In separate disposable databases,
+factory.migrate() applied all ten entries and a status check confirmed completion.
+An empty GET /auth/api/get-session initialized the account tables, with zero
+users and memberships. Each server then restarted on the same disposable
+database without migration or missing-table warnings. Better Auth also logged
+a shared rate-limit bucket for the loopback test client with no client IP.
+No production migrations ran.
+
+['ISOLATED MIGRATION finished 10 inspected true']
+isolated dev, HTTP 401 bridge 401 migrated storage 806912
+Empty account status 200
+Users and memberships [0, 0]
+temporary listeners closed
+No pending migration warnings after restart.
+isolated dev, HTTP 401 bridge 401 migrated storage 806912
+Empty account status 200
+Users and memberships [0, 0]
+temporary listeners closed
+No pending migration warnings after restart.
+No member or Factory warnings on prepared storage.
+['ISOLATED MIGRATION finished 10 inspected true']
+isolated start, HTTP 401 bridge 401 migrated storage 806912
+Empty account status 200
+Users and memberships [0, 0]
+temporary listeners closed
+No pending migration warnings after restart.
+isolated start, HTTP 401 bridge 401 migrated storage 806912
+Empty account status 200
+Users and memberships [0, 0]
+temporary listeners closed
+No pending migration warnings after restart.
+No member or Factory warnings on prepared storage.
+
+Read-only preflight on the original app
+node docs/performance/install.mjs --check
+Expected status 1. No service was stopped and no files were installed.
+Source matches the before version.
+{
+  agentFolders: 0,
+  openRuns: 2,
+  starts: 0,
+  decisions: 0,
+  pendingSessions: 0,
+  suspendedCalls: 2
+}
+Update deferred. Review pending work in Factory. The counts can overlap.
+
+Post-install reconstruction test in a disposable copy
+node docs/performance/measure.mjs --suite chat,tools --samples 1
+The updated source was the starting point. The runner applied the patch in
+reverse to reconstruct the original. Both sides returned the expected revisions
+and tool results. The repository fingerprints and all compiled bridge
+and sandbox hashes matched the main comparisons where applicable. These
+one-sample checks are excluded from the timing tables.

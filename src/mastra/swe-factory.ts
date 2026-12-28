@@ -1,0 +1,401 @@
+/**
+ * Connects this server to the owner's project folders on this Mac.
+ *
+ * Each factory gets its own projects as repositories. The SWE Factory engine that worked on them
+ * before is retired. Its old jobs stay as cards, and nothing here reads the engine any more.
+ */
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import type { FactoryBoardEngineContext } from '@mastra/factory';
+import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/integrations/base';
+
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
+
+import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
+import { Publisher } from './publish.js';
+import { lendCommit, localCloneUrl } from './locked-sandbox.js';
+import { markReady, mergeFacts, squashMerge } from './github-merge.js';
+import { Merger } from './merge.js';
+import { LocalReviews, ReviewBoardEngine } from './review.js';
+
+type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
+type Scope = { orgId: string; userId: string; factoryProjectId: string };
+export type Profile = { name: string; path: string; base: string; github?: string };
+/** `linear` names the Linear project whose new issues come to this factory. */
+export type Group = { name: string; projects: string[]; linear?: string };
+type Source = { id: string; name: string; type: string };
+/** Kept in factories.json, so the owner can rename a factory or change its Linear project. */
+type Saved = Record<string, { id: string; linear?: boolean }>;
+type Place = Scope & { group: Group };
+/** The board with the retired engine's jobs. */
+const OLD_JOBS = 'jobs';
+const EVERY = 15_000;
+/** How often cards that wait for Review are tried again, and approved pull requests are looked at. */
+const RETRY = 120_000;
+/** How long to wait before Linear is asked again for a project it did not have. */
+const AGAIN = 10 * 60_000;
+
+const refuse = async (): Promise<never> => {
+  throw new Error('This server opens draft pull requests only, after the owner allowed it. The owner does everything else on GitHub.');
+};
+
+export class SweFactory implements FactoryIntegration {
+  readonly id = 'swe-factory';
+  readonly #data: string;
+  readonly #folders: Profile[];
+  readonly #groups: Group[];
+  readonly #linear?: (owner: { orgId: string; userId: string }) => Promise<Source[]>;
+  #context?: IntegrationContext;
+  #places?: Place[];
+  #problem = '';
+  readonly #connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
+  #issues?: ReadonlySet<string>;
+  /** The Linear projects that were not found, by name, and when Linear was asked. */
+  readonly #missing = new Map<string, number>();
+  readonly #publisher: Publisher;
+  readonly #reviews: LocalReviews;
+
+  constructor(options: {
+    data: string;
+    /** One factory each, the first being the one that already existed. Other projects get their own. */
+    factories?: Group[];
+    /** The projects: one folder on this Mac each. */
+    folders?: Profile[];
+    /** The Linear projects this server can read. */
+    linear?: (owner: { orgId: string; userId: string }) => Promise<Source[]>;
+    /** Called once the owner's account exists. */
+    connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
+    /** For tests: a made-up GitHub. */
+    publisher?: Publisher;
+  }) {
+    this.#publisher = options.publisher ?? new Publisher({ data: options.data });
+    this.#reviews = new LocalReviews(options.data);
+    this.#connected = options.connected;
+    this.#data = options.data;
+    this.#groups = options.factories ?? [];
+    this.#folders = options.folders ?? [];
+    this.#linear = options.linear;
+  }
+
+  /** Linear issues that already have a card from the retired engine. Refuses to guess before the first successful read. */
+  issues() {
+    if (!this.#issues) throw new Error('The cards have not been read yet.');
+    return this.#issues;
+  }
+
+  routes(context: IntegrationContext) {
+    this.#context = context;
+    return [];
+  }
+
+  diagnostics() {
+    return { connected: Boolean(this.#places) && !this.#problem };
+  }
+
+  get #control() {
+    if (!this.#context) throw new Error('The server is not ready.');
+    return this.#context.storage.sourceControl;
+  }
+
+  /** Repositories are folders on this Mac. Sessions clone them into their own folder. */
+  readonly versionControl: VersionControl = {
+    initialize: () => {},
+    registerInstallation: ({ orgId, userId, installation }) =>
+      this.#control.installations.upsert({ orgId, connectedByUserId: userId, ...installation }),
+    registerRepositories: ({ orgId, installationId, repositories }) =>
+      Promise.all(
+        repositories.map(repository =>
+          this.#control.repositories.upsert({ orgId, input: { installationId, ...repository } }),
+        ),
+      ),
+    getRepositoryTarget: async ({ orgId, repositoryId }) => {
+      const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
+      const github = this.projects().find(({ name }) => name === repository?.externalId)?.github;
+      if (!github) throw new Error('This project has no GitHub repository.');
+      // Mastra insists on a token. This one opens nothing: reads go through the owner's `gh`.
+      return { connection: { type: 'oauth', accessToken: 'local' }, sourceId: github };
+    },
+    getRepositoryAccess: async ({ orgId, repositoryId }) => {
+      const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
+      const profile = this.projects().find(({ name }) => name === repository?.externalId);
+      if (!profile) throw new Error('This server no longer has this project.');
+      // Mastra insists on a token. This one opens nothing: the address leads to a local folder.
+      return { cloneUrl: localCloneUrl(profile.name), authorization: { scheme: 'bearer', token: 'local' } };
+    },
+    ...pullRequestReads,
+    // Publishes the one commit the owner allowed through `pull_request_ask_owner`, as a draft. Anything else is refused.
+    createPullRequest: async ({ sourceId, title, body, baseBranch, headBranch }) =>
+      pullRequest(await this.#publisher.publish({ github: sourceId, branch: headBranch, base: baseBranch, title, body })),
+    updatePullRequest: refuse,
+    closePullRequest: refuse,
+    mergePullRequest: refuse,
+    createComment: refuse,
+    updateComment: refuse,
+    deleteComment: refuse,
+    getReview: refuse,
+    // A review stays on this Mac. On GitHub nobody can approve or refuse their own pull request, and these are the owner's.
+    createReview: async input => this.#reviews.create(input),
+    listReviews: async input => {
+      const page = await pullRequestReads.listReviews(input);
+      return input.cursor ? page : { ...page, reviews: [...page.reviews, ...this.#reviews.list(input)] };
+    },
+    // `gh` opens the agents' pull requests as the owner. Changes asked for in one of these go back to the builder.
+    isFactoryAuthor: async ({ login }) => login.toLowerCase() === (await ownerLogin()).toLowerCase(),
+    updateReview: refuse,
+    submitReview: refuse,
+    dismissReview: refuse,
+    deletePendingReview: refuse,
+    createReviewComment: refuse,
+    updateReviewComment: refuse,
+    deleteReviewComment: refuse,
+    requestReviewers: refuse,
+    removeRequestedReviewers: refuse,
+  };
+
+  /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
+  boardEngine(context: FactoryBoardEngineContext) {
+    const engine = new ReviewBoardEngine(context, {
+      lend: async (name, { number, headSha }) => lendCommit(this.#data, name, number, headSha),
+      projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
+      find: openPullRequest,
+    });
+    const merger = new Merger({
+      data: this.#data,
+      approved: () => this.#reviews.approved(),
+      commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
+      facts: mergeFacts,
+      owner: ownerLogin,
+      ready: markReady,
+      merge: squashMerge,
+    });
+    const round = async () => {
+      await engine.retry();
+      await merger.round();
+    };
+    setInterval(() => void round().catch(error => console.warn('[review]', error)), RETRY).unref();
+    return engine;
+  }
+
+  /** The tool that asks the owner before anything is published. The answer comes from the owner's page, never from an agent. */
+  tools() {
+    return {
+      pull_request_ask_owner: createTool({
+        id: 'pull_request_ask_owner',
+        description:
+          "Asks the owner whether this session's pushed branch may be published to GitHub as a draft pull request. Call it after source_control_push_branch and before source_control_create_change_request, with the title and description you will use. It shows the owner the repository, the commit and the changed files, and waits for the answer in the chat. Only the owner can allow it: do not call it again after a Deny, and never tell the owner's answer yourself. Allow covers that one commit and title.",
+        inputSchema: z.object({
+          title: z.string().trim().min(1).max(300),
+          body: z.string().max(3000).optional().describe('The description for the pull request, exactly as you will pass it on. The owner sees it.'),
+        }),
+        suspendSchema: z.object({ question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string().optional() })) }),
+        // No resume schema on purpose: the page then shows the question with its two choices, as it does for
+        // ask_user, and other agents' approval tools, which only answer yes-or-no schemas, cannot answer it.
+        execute: async ({ title, body }, context: any) => {
+          const sessionId = context?.requestContext?.get('controller')?.sessionId;
+          const call = context?.agent?.toolCallId ?? context?.toolCallId;
+          const session = sessionId && (await this.#control.sessions.getBySessionId(sessionId));
+          if (!session?.projectRepositoryId || !call) throw new Error('This chat has no repository, so nothing can be published.');
+          const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
+          const repository = linked && (await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId }));
+          const project = this.projects().find(({ name }) => name === repository?.externalId);
+          if (!project) throw new Error('This server no longer has this project.');
+          return this.#publisher.ask({
+            key: `${session.id}:${call}`,
+            sessionId: session.id,
+            project: { ...project, base: session.baseBranch ?? project.base },
+            branch: session.branch,
+            title,
+            body,
+            resume: context?.agent?.resumeData ?? context?.resumeData,
+            suspend: context?.agent?.suspend ?? context?.suspend,
+          });
+        },
+      }),
+    };
+  }
+
+  /** Connects once the owner has an account, then keeps the list of taken issues up to date. */
+  async start() {
+    const tick = async () => {
+      let problem = '';
+      try {
+        if (!this.#places) {
+          const places = await this.#connect();
+          if (places?.[0]) await this.#connected?.(places[0]);
+          this.#places = places;
+        }
+        if (this.#places) {
+          await this.#readOldJobs(this.#places);
+          await this.#connectLinear(this.#places);
+        }
+      } catch (error) {
+        // The last known list stays until the next successful read.
+        problem = error instanceof Error ? error.message : String(error);
+      }
+      if (problem && problem !== this.#problem) console.warn(`[swe-factory] ${problem}`);
+      this.#problem = problem;
+      setTimeout(tick, EVERY).unref();
+    };
+    await tick();
+  }
+
+  /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
+  async projectsOf(sessionId: string): Promise<Profile[]> {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.factoryProjectId) return [];
+    const { orgId, factoryProjectId, projectRepositoryId } = session;
+    const links = await this.#control.projectRepositories.listByProject({ orgId, factoryProjectId });
+    const own = links.filter(({ id }) => id === projectRepositoryId);
+    const found: Profile[] = [];
+    for (const { repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
+      const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
+      const project = this.projects().find(({ name }) => name === repository?.externalId);
+      // Never go on in another project's folder when the chat's own one is not here.
+      if (!project && !found.length) return [];
+      if (project) found.push(project);
+    }
+    return found;
+  }
+
+  projects(): Profile[] {
+    // HOME is this server's own folder, so ask the system for the owner's.
+    return this.#folders.map(project => ({ ...project, path: project.path.replace(/^~(?=\/)/, userInfo().homedir) }));
+  }
+
+  async #connect(): Promise<Place[] | undefined> {
+    const db = new DatabaseSync(join(this.#data, 'factory.db'), { readOnly: true });
+    let owner;
+    try {
+      owner = db.prepare("select organizationId as orgId, userId from member where role = 'owner' limit 1").get();
+    } finally {
+      db.close();
+    }
+    if (!owner || !this.#context) return;
+    const { orgId, userId } = owner as { orgId: string; userId: string };
+    const { projects } = this.#context.storage;
+    const all = this.projects().map(({ name }) => name);
+    const groups = [
+      ...this.#groups,
+      ...all
+        .filter(name => !this.#groups.some(group => group.projects.includes(name)))
+        .map(name => ({ name, projects: [name] })),
+    ];
+    const saved = this.#saved();
+    const existing = await projects.list({ orgId });
+    const places: Place[] = [];
+    for (const [index, group] of groups.entries()) {
+      const key = group.projects[0]!;
+      let project = existing.find(({ id }) => id === saved[key]?.id);
+      if (!project && index === 0 && existing[0] && Object.keys(saved).length === 0) {
+        project = (await projects.update({ orgId, id: existing[0].id, input: { name: group.name } })) ?? undefined;
+      }
+      // Mastra's setup page needs GitHub or GitLab. Creating the factory here skips that page.
+      project ??= await projects.create({
+        orgId,
+        userId,
+        input: { name: group.name, defaultModelId: existing[0]?.defaultModelId, modelScope: existing[0]?.modelScope },
+      });
+      if (saved[key]?.id !== project.id) this.#save({ ...this.#saved(), [key]: { id: project.id } });
+      places.push({ orgId, userId, factoryProjectId: project.id, group });
+    }
+    for (const place of places) await this.#linkRepositories(place);
+    return places;
+  }
+
+  #saved(): Saved {
+    const file = join(this.#data, 'factories.json');
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  }
+
+  #save(saved: Saved) {
+    writeFileSync(join(this.#data, 'factories.json'), JSON.stringify(saved, null, 2), { mode: 0o600 });
+  }
+
+  /** Sends each Linear project's new issues to its factory. Done once: later changes are the owner's. */
+  async #connectLinear(places: Place[]) {
+    const intake = this.#context?.storage.intake;
+    const waiting = places.filter(({ group }) => group.linear && !this.#saved()[group.projects[0]!]?.linear);
+    // A factory that the owner marked as done in factories.json is no longer a problem.
+    for (const name of [...this.#missing.keys()]) if (!waiting.some(({ group }) => group.linear === name)) this.#missing.delete(name);
+    if (!intake || !this.#linear || waiting.length === 0) return;
+    const { orgId, userId } = waiting[0]!;
+    const due = waiting.filter(({ group }) => Date.now() - (this.#missing.get(group.linear!) ?? 0) >= AGAIN);
+    const sources = due.length ? (await this.#linear({ orgId, userId })).filter(({ type }) => type === 'project') : [];
+    if (due.length && sources.length === 0) return; // Linear is not connected yet.
+    for (const { factoryProjectId, group } of due) {
+      const source = sources.find(({ name }) => name === group.linear);
+      if (!source) {
+        // One wrong name must not keep the other factories waiting. It is reported at the end.
+        this.#missing.set(group.linear!, Date.now());
+        continue;
+      }
+      this.#missing.delete(group.linear!);
+      await intake.setBinding({ orgId, integrationId: 'linear', sourceId: source.id, factoryProjectId, userId, adminApproved: true });
+      await intake.addSources({ orgId, integrationId: 'linear', sourceIds: [source.id] });
+      const current = (await intake.getConfig({ orgId, integrationIds: ['linear'] })).linear;
+      await intake.mergeConfig({ orgId, config: { linear: { ...current, enabled: true, sourceIds: current?.sourceIds ?? [source.id] } } });
+      const saved = this.#saved();
+      const key = group.projects[0]!;
+      this.#save({ ...saved, [key]: { ...saved[key]!, linear: true } });
+    }
+    if (this.#missing.size) throw new Error(`Linear has no project named ${[...this.#missing.keys()].join(', ')}.`);
+  }
+
+  async #linkRepositories({ orgId, userId, factoryProjectId, group }: Place) {
+    const installation = await this.versionControl.registerInstallation({
+      orgId,
+      userId,
+      installation: { externalId: 'this-mac', accountName: 'This Mac' },
+    });
+    const repositories = await this.versionControl.registerRepositories({
+      orgId,
+      installationId: installation.id,
+      repositories: this.projects().filter(({ name }) => group.projects.includes(name)).map(({ name, base }) => ({
+        externalId: name,
+        slug: `this-mac/${name}`,
+        defaultBranch: base,
+      })),
+    });
+    const control = this.#control;
+    const connection =
+      (await control.connections.list({ orgId, factoryProjectId })).find(c => c.installationId === installation.id) ??
+      (await control.connections.create({
+        orgId,
+        factoryProjectId,
+        installationId: installation.id,
+        createdByUserId: userId,
+      }));
+    const linked = await control.projectRepositories.list({ orgId, connectionId: connection.id });
+    for (const { id } of repositories) {
+      if (linked.some(link => link.repositoryId === id)) continue;
+      await control.projectRepositories.link({ orgId, connectionId: connection.id, repositoryId: id });
+    }
+    for (const link of linked) {
+      if (repositories.some(({ id }) => id === link.repositoryId)) continue;
+      // Mastra deletes the sessions of a project it unlinks, so one with sessions stays.
+      const sessions = await control.sessions.listByProjectRepository({ projectRepositoryId: link.id });
+      if (sessions.length === 0) await control.projectRepositories.unlink({ orgId, id: link.id });
+    }
+  }
+
+  /**
+   * An old job that the owner moved to another board stands for its Linear issue, so the issue must not come in as
+   * a second card. Issues of the jobs left on the old board come in like any other.
+   */
+  async #readOldJobs(places: Place[]) {
+    const cards = this.#context?.runtime?.workItems;
+    if (!cards) throw new Error('The board is not ready.');
+    const issues = new Set<string>();
+    for (const { orgId, factoryProjectId } of places) {
+      for (const { board, externalSource, metadata } of await cards.list({ orgId, factoryProjectId })) {
+        const issue = metadata?.issue;
+        if (externalSource?.integrationId === this.id && board !== OLD_JOBS && typeof issue === 'string') issues.add(issue);
+      }
+    }
+    this.#issues = issues;
+  }
+}

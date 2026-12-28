@@ -1,0 +1,286 @@
+/**
+ * Checks the loop Execute, Review, back to Execute, and approved. Mastra's own storage, board, move
+ * service and review tool do the work here. Everything else is made up: the project, the card, the
+ * pull request and GitHub's answers. No agent, no Git, no network, no real data. Git: review-git-check.ts.
+ */
+import { mkdtempSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { RequestContext } from '@mastra/core/request-context';
+import { DispatcherBoardEngine, readExitResult } from '@mastra/factory';
+import { createBoardRegistry } from '@mastra/factory/boards';
+import { recordPhaseOutcome } from '@mastra/factory/rules/outcome-writer';
+import { FactoryTransitionService } from '@mastra/factory/rules/transition-service';
+import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
+import { FactoryProjectsStorage } from '@mastra/factory/storage/domains/projects/base';
+import { SourceControlStorage } from '@mastra/factory/storage/domains/source-control/base';
+import { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/base';
+import { LibSQLFactoryStorage } from '@mastra/libsql';
+
+import { LocalReviews, MOST_REVIEWS, pickOpen, ReviewBoardEngine } from './mastra/review.js';
+
+let bad = 0;
+const ok = (name: string, good: unknown, detail: unknown = '') => {
+  if (!good) bad++;
+  console.log(good ? 'PASS' : 'FAIL', name, good ? '' : JSON.stringify(detail));
+};
+
+const data = mkdtempSync(join(tmpdir(), 'review-check-'));
+const GITHUB = 'made-up/sample', BRANCH = 'factory/linear-card-1';
+const [first, second, third] = ['1', '2', '3'].map(digit => digit.repeat(40)) as [string, string, string];
+const row = (number: number, branch: string, sha: string, more: object = {}) => ({
+  number, title: 'Made-up change', html_url: `https://github.invalid/${GITHUB}/pull/${number}`, user: { login: 'owner' }, assignees: [], requested_reviewers: [],
+  labels: [], body: '', state: 'open', draft: true, base: { ref: 'main', repo: { id: 11 } }, head: { ref: branch, sha, repo: { id: 11 } },
+  created_at: '2026-01-01T00:00:00Z', updated_at: new Date().toISOString(), ...more,
+});
+let rows: any[] = [], asked = 0, down = 0;
+const find = async (github: string, branch: string) => {
+  asked++;
+  if (down-- > 0) throw new Error('GitHub did not answer.');
+  return github === GITHUB ? pickOpen(rows, branch) : undefined;
+};
+/** What the reviewer's copies can load, by pull request, and what is not on this Mac. */
+const lent = new Map<number, string>(), missing = new Set<string>([third]);
+const lend = async (_project: string, { number, headSha }: { number: number; headSha: string }) => {
+  if (missing.has(headSha)) throw new Error('The commit is not on this Mac.');
+  lent.set(number, headSha);
+};
+
+// Mastra's own parts, on a database of this check.
+const storage = new LibSQLFactoryStorage({ id: 'review-check', url: `file:${join(data, 'factory.db')}` });
+const cards = storage.registerDomain(new WorkItemsStorage());
+const sources = storage.registerDomain(new SourceControlStorage());
+const projects = storage.registerDomain(new FactoryProjectsStorage());
+await storage.init();
+const orgId = 'o', userId = 'u';
+const factoryProjectId = (await projects.create({ orgId, userId, input: { name: 'Made up' } })).id;
+const control = sources.forIntegration('swe-factory');
+const installation = await control.installations.upsert({ orgId, connectedByUserId: userId, externalId: 'this-mac', accountName: 'This Mac' });
+const repository = await control.repositories.upsert({ orgId, input: { installationId: installation.id, externalId: 'sample', slug: 'this-mac/sample', defaultBranch: 'main' } });
+const connection = await control.connections.create({ orgId, factoryProjectId, installationId: installation.id, createdByUserId: userId });
+const link = await control.projectRepositories.link({ orgId, connectionId: connection.id, repositoryId: repository.id });
+
+const boards = createBoardRegistry();
+let working = false;
+const context = { runs: { inFlight: async () => working, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
+const engine = new ReviewBoardEngine(context, { lend, projectOf: async () => ({ name: 'sample', github: GITHUB }), find, wait: 1 });
+const plain = new DispatcherBoardEngine(context);
+
+const reviews = new LocalReviews(data);
+const published: string[] = [];
+const versionControl = new Proxy({
+  getRepositoryTarget: async () => ({ connection: { type: 'oauth', accessToken: 'local' }, sourceId: GITHUB }),
+  getPullRequest: async () => ({ id: '7', author: 'owner', state: 'open', headSha: rows[0].head.sha, headBranch: BRANCH }),
+  isFactoryAuthor: async ({ login }: { login: string }) => login === 'owner',
+  createReview: async (input: any) => reviews.create(input),
+} as Record<string, unknown>, { get: (known, name: string) => known[name] ?? (() => (published.push(name), undefined)) });
+
+let count = 0;
+/** A chat that works on the card in a phase, as Mastra starts one. */
+const start = async (cardId: string, role: string, branch: string) => {
+  const sessionId = `session-${++count}`;
+  await control.sessions.create({ sessionId, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
+  const card = (await cards.get({ orgId, id: cardId }))!;
+  const { binding } = await cards.prepareRunStart({
+    orgId, userId, factoryProjectId, role, workItem: { id: cardId, input: { title: card.title } },
+    session: { sessionId, branch, threadId: sessionId }, resourceId: sessionId, kickoffKey: sessionId, kickoffMessage: null,
+  });
+  await cards.markPendingStart(binding.id, 'sent');
+  return { sessionId, binding };
+};
+/** Takes the runs that Mastra queued, as its dispatcher does, and says which skill each one starts. */
+const queued = async () => {
+  const now = new Date(), ownerId = 'check';
+  const taken = await cards.claimDeferredDecisions({ ownerId, now, leaseExpiresAt: new Date(+now + 60_000), limit: 50 } as never);
+  for (const { id } of taken) await cards.completeDeferredDecision({ id, orgId, factoryProjectId, ownerId }, now);
+  return taken.map(({ decision }) => (decision as any).skillName ?? decision.type).join();
+};
+const newCard = async (title: string, branch: string) => {
+  const { item } = await cards.upsert({ orgId, userId, factoryProjectId, input: { board: 'work', title, stages: ['execute'], externalSource: { integrationId: 'linear', type: 'issue', externalId: title, url: null as never } } });
+  return { id: item.id, ...(await start(item.id, 'work', branch)) };
+};
+const at = async (id: string) => (await cards.get({ orgId, id }))!;
+type Chat = Awaited<ReturnType<typeof start>>;
+/** The agent reports how its phase ended, and its run ends. */
+const report = async (id: string, chat: Chat, key: string, result: { reason: string; details?: string; headSha?: string }, by = engine as DispatcherBoardEngine) => {
+  const item = await at(id), stage = item.stages[0]!, board = boards.get('work')!;
+  const outcome = (board.phases[stage] as any).outcomes.find((one: any) => one.key === key);
+  await recordPhaseOutcome({ storage: cards, binding: chat.binding, item, board, stage, outcome, ...result } as never);
+  return end(chat, by);
+};
+const end = (chat: Chat, by = engine as DispatcherBoardEngine) => by.runEnded(chat.binding, by).then(moved => (moved ? 'moved' : 'stays'), error => String(error.message));
+/** The agent calls Mastra's review tool, and its run ends. */
+const review = async (id: string, event: string, body: string) => {
+  const chat = await start(id, 'review', `factory/pr-7-${count}`);
+  const requestContext = new RequestContext();
+  requestContext.set('user', { id: userId, organizationId: orgId, workosId: userId } as never);
+  requestContext.set('controller', { sessionId: chat.sessionId, getState: () => ({}) } as never);
+  const tools: any = await createSourceControlTools({ requestContext, providers: [{ id: 'swe-factory', storage: control, versionControl: versionControl as never }], audit: { record: async () => {} } as never });
+  const said = await tools.source_control_review_change_request.execute({ changeRequestId: '7', event, body, reason: body.split('\n')[0] });
+  const result: any = readExitResult('source_control_review_change_request', 'success', said);
+  if (result?.factoryExit !== 'outcome') return JSON.stringify(said);
+  return report(id, chat, result.outcome, { reason: result.reason, details: result.details, headSha: result.headSha });
+};
+
+/** The owner moves the card by hand. */
+const human = async (id: string, stage: string) => {
+  await queued();
+  const item = await at(id);
+  return engine.requestMove({ orgId, factoryProjectId, workItemId: id, board: 'work', stage, expectedRevision: item.revision, actor: { type: 'human', id: userId }, ingress: { type: 'human', identity: `human-${++count}` }, cause: 'board_move' } as never);
+};
+
+// What went wrong before: Mastra's own engine refuses the move, because nothing attached the pull request.
+rows = [row(7, BRANCH, first)];
+const card = await newCard('Card 1', BRANCH);
+const before = await report(card.id, card, 'review', { reason: 'Pull request opened.' }, plain);
+ok('without the fix the card cannot enter Review', /holds only cards with a pull request/.test(before) && (await at(card.id)).stages[0] === 'execute', before);
+
+// The same report again, now with the fix.
+let answer = await end(card);
+let now = await at(card.id);
+ok('Execute goes to Review, also after an earlier refusal', answer === 'moved' && now.stages[0] === 'pr-review', { answer, stages: now.stages });
+let runs = await queued();
+ok('and a review starts there', /factory-review/.test(runs), runs);
+ok('the pull request is attached to the card', now.metadata?.openPullRequestNumber === 7 && now.metadata?.pullRequestHeadSha === first && now.workItem.sources?.some((one: any) => one.sourceType === 'pull-request'), now.metadata);
+ok("the reviewer's copy can load the pull request", lent.get(7) === first);
+
+const findings = 'Verdict: request changes\n\n1. a.txt needs a second line.';
+answer = await review(card.id, 'request-changes', findings);
+now = await at(card.id);
+ok('requested changes send the card back to Execute', answer === 'moved' && now.stages[0] === 'execute', { answer, stages: now.stages });
+runs = await queued();
+ok('and the builder starts there', /factory-build/.test(runs), runs);
+ok('the findings are on the card for the builder', (now.metadata?.outcomeRecords as any)?.['pr-review']?.details === findings, now.metadata?.outcomeRecords);
+
+rows = [row(7, BRANCH, second)];
+let builder = await start(card.id, 'work', BRANCH);
+answer = await report(card.id, builder, 'review', { reason: 'Fixed.' });
+now = await at(card.id);
+ok('the fixed work goes to Review again', answer === 'moved' && now.stages[0] === 'pr-review', { answer, stages: now.stages });
+ok('the card knows the new commit', now.metadata?.pullRequestHeadSha === second, now.metadata);
+ok("the reviewer's copy gets the new commit", lent.get(7) === second);
+
+answer = await review(card.id, 'approve', 'Verdict: approve\n\nGood.');
+now = await at(card.id);
+ok('a good review leaves the card approved in Review', answer === 'stays' && now.stages[0] === 'pr-review' && (now.metadata?.outcomeRecords as any)?.['pr-review']?.outcome === 'approve', { answer, metadata: now.metadata });
+const verdicts = () => reviews.approved().find(one => one.pullRequestId === '7')!.verdicts;
+const mergeable = () => engine.approved('github:11:pull-request:7', verdicts());
+ok('the approved card may be merged, at the commit that was reviewed', (await mergeable()) === second, verdicts());
+ok('but not when the verdict is about a commit that the reviewer was not given', !(await engine.approved('github:11:pull-request:7', verdicts().map(one => ({ ...one, commitId: third })))));
+await new Promise(done => setTimeout(done, 5));
+const later = (state: string) => engine.approved('github:11:pull-request:7', [...verdicts(), { state, commitId: third, at: new Date().toISOString() }]);
+ok("a builder's later approval changes nothing", (await later('approved')) === second);
+ok('later requested changes stop it', !(await later('changes-requested')));
+working = true;
+ok('but not while an agent works on it', !(await mergeable()));
+working = false;
+ok('nor for an unknown pull request', !(await engine.approved('github:11:pull-request:99', verdicts())));
+ok('both reviews are kept on this Mac', reviews.list({ sourceId: GITHUB, pullRequestId: '7' }).map(one => one.state).join() === 'changes-requested,approved' && readdirSync(join(data, 'reviews')).length === 1);
+ok('nothing was written to GitHub', published.length === 0, published);
+
+// A later round must not review what the pull request was before.
+await human(card.id, 'execute');
+builder = await start(card.id, 'work', BRANCH);
+down = 99;
+answer = await report(card.id, builder, 'review', { reason: 'Fixed.' });
+ok('GitHub is away in a later round: no review of the old commit', /did not answer/.test(answer) && (await at(card.id)).stages[0] === 'execute', answer);
+down = 0;
+missing.add(second);
+ok('the new commit is not here in a later round: the same', (await human(card.id, 'pr-review')).status === 'rejected' && (await at(card.id)).stages[0] === 'execute');
+missing.delete(second);
+rows = [];
+ok('the pull request was closed or merged: no review', (await human(card.id, 'pr-review')).status === 'rejected' && (await at(card.id)).stages[0] === 'execute');
+rows = [row(7, BRANCH, second)];
+ok('when all is well again the card enters Review', (await human(card.id, 'pr-review')).status === 'accepted');
+
+ok('an approval from before the card came back to Review does not count', !(await mergeable()));
+reviews.create({ sourceId: GITHUB, pullRequestId: '7', event: 'approve', body: 'By the builder itself.', commitId: second } as never);
+ok('nor does an approval that no reviewer reported', !(await mergeable()));
+
+// Cards that must not enter Review.
+for (const [name, list] of [
+  ['no pull request', []],
+  ["a pull request of another card's branch", [row(8, 'factory/linear-card-9', first)]],
+  ['a pull request from a fork with the same branch name', [row(8, 'factory/linear-card-2', first, { head: { ref: 'factory/linear-card-2', sha: first, repo: { id: 99 } } })]],
+  ['a closed pull request', [row(8, 'factory/linear-card-2', first, { state: 'closed' })]],
+] as const) {
+  rows = [...list];
+  const other = await newCard(`Card with ${name}`, 'factory/linear-card-2');
+  answer = await report(other.id, other, 'review', { reason: 'Done.' });
+  ok(`${name}: the card stays in Execute`, /holds only cards with a pull request/.test(answer) && (await at(other.id)).stages[0] === 'execute', answer);
+}
+
+// GitHub is away for a moment, and then for long.
+rows = [row(7, 'factory/linear-card-3', second)];
+await (async () => {
+  const other = await newCard('Card with a short outage', 'factory/linear-card-3');
+  down = 1;
+  answer = await report(other.id, other, 'review', { reason: 'Done.' });
+  // Pull request 7 belongs to the first card, so this one is refused, but only after GitHub was asked again.
+  ok("another card's pull request is not taken over", (await at(other.id)).stages[0] === 'execute', answer);
+})();
+rows = [{ ...row(9, 'factory/linear-card-4', second) }];
+const late = await newCard('Card with an outage', 'factory/linear-card-4');
+down = 99;
+asked = 0;
+answer = await report(late.id, late, 'review', { reason: 'Done.' });
+ok('a long outage of GitHub: the card stays in Execute after three tries', asked === 3 && (await at(late.id)).stages[0] === 'execute', { asked, answer });
+down = 1;
+const moved = await human(late.id, 'pr-review');
+ok('the owner can then move it to Review by hand, also over a short outage', moved.status === 'accepted' && (await at(late.id)).stages[0] === 'pr-review', moved);
+
+// A commit that is not on this Mac yet.
+rows = [row(10, 'factory/linear-card-5', third)];
+const absent = await newCard('Card with a missing commit', 'factory/linear-card-5');
+await report(absent.id, absent, 'review', { reason: 'Done.' });
+ok('a commit that is not on this Mac: the card stays in Execute', (await at(absent.id)).stages[0] === 'execute' && (await at(absent.id)).metadata?.openPullRequestNumber === undefined);
+missing.clear();
+ok('once it is here, the owner can move the card to Review', (await human(absent.id, 'pr-review')).status === 'accepted' && lent.get(10) === third);
+
+// Stuck cards go to Review by themselves.
+rows = [];
+const stuck = await newCard('Stuck card', 'factory/linear-card-6');
+await report(stuck.id, stuck, 'review', { reason: 'Done.' });
+const stage = async () => (await at(stuck.id)).stages[0];
+await engine.retry();
+ok('a later try without a pull request changes nothing', (await stage()) === 'execute');
+rows = [row(12, 'factory/linear-card-6', second)];
+working = true;
+await engine.retry();
+ok('nor while an agent works on the card', (await stage()) === 'execute');
+working = false;
+down = 99;
+await queued();
+await engine.retry();
+ok('nor while GitHub is away', (await stage()) === 'execute');
+down = 0;
+await engine.retry();
+ok('a stuck card goes to Review by itself', (await stage()) === 'pr-review' && (await at(stuck.id)).metadata?.openPullRequestNumber === 12);
+ok('and one review starts there', (await queued()).split(',').filter(one => /factory-review/.test(one)).length === 1);
+await human(stuck.id, 'execute');
+await queued();
+await engine.retry();
+ok('a card that the owner moved back stays there', (await stage()) === 'execute');
+
+// The loop has an end.
+rows = [row(7, BRANCH, second)];
+const again = await human(card.id, 'execute');
+ok('the owner can send an approved card back to Execute', again.status === 'accepted', again);
+for (let round = 1; round <= MOST_REVIEWS; round++) {
+  builder = await start(card.id, 'work', BRANCH);
+  await report(card.id, builder, 'review', { reason: `Round ${round}.` });
+  answer = await review(card.id, 'request-changes', `Verdict: request changes\n\nRound ${round}.`);
+  const { stages } = await at(card.id);
+  if (round < MOST_REVIEWS) ok(`round ${round} goes back to Execute`, answer === 'moved' && stages[0] === 'execute', { answer, stages });
+  else ok(`round ${round} waits in Review for the owner`, /until the owner/.test(answer) && stages[0] === 'pr-review', { answer, stages });
+}
+ok('the owner can still send it back', (await human(card.id, 'execute')).status === 'accepted' && (await at(card.id)).stages[0] === 'execute');
+builder = await start(card.id, 'work', BRANCH);
+await report(card.id, builder, 'review', { reason: 'After the owner.' });
+answer = await review(card.id, 'request-changes', 'Verdict: request changes\n\nOnce more.');
+ok('and the count starts again after that', answer === 'moved' && (await at(card.id)).stages[0] === 'execute', answer);
+ok('still nothing was written to GitHub', published.length === 0, published);
+
+console.log(bad ? `${bad} FAILED` : 'All passed.');
+process.exit(bad ? 1 : 0);
