@@ -14,6 +14,8 @@ import { join } from 'node:path';
 import { DispatcherBoardEngine } from '@mastra/factory';
 import type { FactoryBoardEngineContext, FactoryTransitionRequest, FactoryTransitionResult } from '@mastra/factory';
 import { pullRequestReviewPhase, pullRequestSources } from '@mastra/factory/boards';
+import { reportedPhaseOutcome } from '@mastra/factory/boards/phase-outcomes';
+import { applyPhaseOutcome } from '@mastra/factory/rules/phase-outcome-move';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { FactoryIntegration } from '@mastra/factory/integrations/base';
 import type { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/base';
@@ -21,6 +23,8 @@ import type { WorkItemsStorage } from '@mastra/factory/storage/domains/work-item
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Card = NonNullable<Awaited<ReturnType<WorkItemsStorage['get']>>>;
 type Project = { name: string; github?: string };
+type Match = { name: string; pull: OpenPullRequest };
+type Binding = Awaited<ReturnType<WorkItemsStorage['listActiveRunBindings']>>[number];
 export type OpenPullRequest = {
   repositoryId: number;
   number: number;
@@ -48,6 +52,7 @@ export type ReviewOptions = {
 /** After this many reviews that ask for changes, the card waits for the owner. A move by the owner starts the count again. */
 export const MOST_REVIEWS = 3;
 const TRIES = 3;
+const RETRY_WORKERS = 3;
 /** Mastra hands at most this much of a review to the builder. */
 const LONGEST = 19_000;
 
@@ -75,6 +80,14 @@ function sentBack(card: Card, phase: string) {
   return counts?.[phase]?.['request-changes'] ?? 0;
 }
 
+// A report may share the timestamp of entry. If the *previous* visit to that
+// same stage also ended at this instant, the stamp cannot distinguish the visits.
+// Respect the intervening move and wait for a new report.
+function tiedWithPreviousVisit(card: Card, phase: string, at: string) {
+  return card.stageHistory.some(entry =>
+    entry.stage === phase && entry.exitedAt !== undefined && Date.parse(entry.exitedAt) === Date.parse(at));
+}
+
 const refusal = (code: 'forbidden' | 'invalid_transition', reason: string) =>
   ({ status: 'rejected', code, reason, transitionId: crypto.randomUUID() }) as FactoryTransitionResult;
 
@@ -100,10 +113,12 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const card = review && (await this.#cards.get({ orgId: request.orgId, id: request.workItemId }));
     if (!card || card.externalSource?.type === 'pull-request') return super.requestMove(request);
     if (request.stage === review) {
-      const ready = await this.#withPullRequest(request, card);
-      if (typeof ready !== 'string') return super.requestMove(ready);
-      // Mastra itself refuses a card that never had a pull request. One from an earlier round must not be reviewed as it was then.
-      return pullRequestSources(card).length ? refusal('invalid_transition', ready) : super.requestMove(request);
+      const phase = card.stages[0];
+      const report = request.actor.type === 'agent' && reportedPhaseOutcome(card, phase);
+      if (report && tiedWithPreviousVisit(card, phase, report.at)) {
+        return refusal('invalid_transition', 'The card left and returned in the millisecond of this report. A new report is needed.');
+      }
+      return this.#enterReview(request, card);
     }
     if (request.actor.type === 'agent' && card.stages[0] === review && sentBack(card, review) >= MOST_REVIEWS) {
       return refusal('forbidden', `${MOST_REVIEWS} reviews asked for changes. The card waits in Review until the owner has read the findings and moves it.`);
@@ -119,15 +134,18 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     if (this.#retrying) return;
     this.#retrying = true;
     try {
-      for (const binding of await this.#cards.listActiveRunBindings()) {
-        try {
-          const card = await this.#cards.get({ orgId: binding.orgId, id: binding.workItemId });
-          if (!card || !(await this.#waits(card, binding.id))) continue;
-          if (await this.runEnded(binding, this)) console.log(`[review] ${card.title}: went to Review on a later try.`);
-        } catch (error) {
-          console.warn(`[review] A later try failed. ${error instanceof Error ? error.message : error}`);
+      // A slow GitHub request on one card must not hold up all the others.
+      const pending = (await this.#cards.listActiveRunBindings()).values();
+      const worker = async () => {
+        for (const binding of pending) {
+          try {
+            await this.#recover(binding);
+          } catch (error) {
+            console.warn(`[review] A later try failed. ${error instanceof Error ? error.message : error}`);
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: RETRY_WORKERS }, worker));
     } finally {
       this.#retrying = false;
     }
@@ -156,27 +174,55 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     return (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) ? undefined : verdict.commitId;
   }
 
-  /** Whether this chat's report "review" still waits, nobody works on the card, and its pull request is open. */
-  async #waits(card: Card, bindingId: string) {
-    const said = card.metadata?.phaseOutcome as { phase?: string; to?: string; at?: string; bindingId?: string } | undefined;
-    const stage = card.stages[0];
-    if (said?.bindingId !== bindingId || said.phase !== stage || !said.at) return false;
-    // A card that came back to this phase after the report was moved on purpose.
-    const entered = card.stageHistory.filter(entry => entry.stage === stage).at(-1)?.enteredAt;
-    if (!entered || Date.parse(entered) >= Date.parse(said.at)) return false;
-    const board = card.board && (await toBoardSource(this.#boards).load(card)).get(card.board);
-    if (!board || said.to !== pullRequestReviewPhase(board)) return false;
-    const { orgId, factoryProjectId, id: workItemId } = card;
-    if (!this.#runs || (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId }))) return false;
-    return Boolean(await this.#find(card));
+  async #recover(binding: Binding) {
+    const { orgId, factoryProjectId, workItemId } = binding;
+    const card = await this.#cards.get({ orgId, id: workItemId });
+    if (!this.#runs || !card?.board || card.externalSource?.type === 'pull-request' || card.stages.length !== 1) return;
+    const phase = card.stages[0];
+    // Use Mastra's current-visit check, including reports in the millisecond of entry.
+    const said = reportedPhaseOutcome(card, phase);
+    if (!said || said.source !== 'reported' || said.bindingId !== binding.id || said.to === phase) return;
+    if (tiedWithPreviousVisit(card, phase, said.at)) return;
+    const board = (await toBoardSource(this.#boards).load(card)).get(card.board);
+    if (!board || said.to !== pullRequestReviewPhase(board)) return;
+    const scope = { orgId, factoryProjectId, workItemId };
+    if (await this.#runs.inFlight(scope)) return;
+    const match = await this.#find(card);
+    if (!match || await this.#runs.inFlight(scope)) return;
+
+    // Recheck the binding and phase after I/O. Only this revision can use the lookup.
+    const moved = await applyPhaseOutcome({
+      storage: this.#cards,
+      boards: this.#boards,
+      boardEngine: {
+        requestMove: async request => {
+          if (request.expectedRevision !== card.revision || request.stage !== said.to) {
+            return refusal('invalid_transition', 'The card changed while its pull request was being checked.');
+          }
+          return this.#enterReview(request, card, match);
+        },
+      },
+    }, binding, { phase });
+    if (moved) console.log(`[review] ${card.title}: went to Review on a later try.`);
+  }
+
+  async #enterReview(request: FactoryTransitionRequest, card: Card, match?: Match) {
+    const ready = await this.#withPullRequest(request, card, match);
+    if (typeof ready !== 'string') return super.requestMove(ready);
+    // Mastra itself refuses a card that never had a pull request. Never reuse an old attachment.
+    return pullRequestSources(card).length ? refusal('invalid_transition', ready) : super.requestMove(request);
   }
 
   /** The request, after the card's pull request was attached with its newest commit. Otherwise the reason why not. */
-  async #withPullRequest(request: FactoryTransitionRequest, card: Card): Promise<FactoryTransitionRequest | string> {
+  async #withPullRequest(request: FactoryTransitionRequest, card: Card, match?: Match): Promise<FactoryTransitionRequest | string> {
     for (let attempt = 1; ; attempt++) {
       try {
-        const found = await this.#find(card);
-        if (!found) return 'The card has no open pull request.';
+        const found = match ?? await this.#find(card);
+        if (!found) {
+          // A just-opened PR may take a moment to appear. A manual move should answer immediately.
+          if (request.actor.type !== 'agent' || attempt === TRIES) return 'The card has no open pull request.';
+          throw new Error('Waiting for the open pull request to appear.');
+        }
         const { name, pull } = found;
         await this.#options.lend(name, pull);
         const revision = await this.#attach(card, pull);
@@ -188,13 +234,14 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
           ingress: { ...request.ingress, identity: `${request.ingress.identity}:pull-request-${pull.number}` },
         };
       } catch (error) {
-        if (attempt === TRIES) {
+        if (match || attempt === TRIES) {
           const reason = `The pull request could not be attached. ${error instanceof Error ? error.message : error}`;
           console.warn(`[review] ${card.title}: ${reason}`);
           return reason;
         }
         await new Promise(done => setTimeout(done, this.#options.wait ?? 2_000));
-        card = (await this.#cards.get({ orgId: card.orgId, id: card.id })) ?? card;
+        const current = await this.#cards.get({ orgId: card.orgId, id: card.id });
+        if (current?.revision !== card.revision) return 'The card changed while waiting for the pull request.';
       }
     }
   }
@@ -203,8 +250,9 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
   async #find(card: Card) {
     const seen = new Set<string>();
     for (const { sessionId, branch } of Object.values(card.sessions)) {
+      if (!branch) continue;
       const project = await this.#options.projectOf(sessionId);
-      if (!project?.github || !branch || seen.has(`${project.github} ${branch}`)) continue;
+      if (!project?.github || seen.has(`${project.github} ${branch}`)) continue;
       seen.add(`${project.github} ${branch}`);
       const pull = await this.#options.find(project.github, branch);
       if (pull) return { name: project.name, pull };

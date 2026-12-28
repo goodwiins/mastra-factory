@@ -32,7 +32,7 @@ try {
   });
   console.log(command(process.execPath,[join(import.meta.dirname,'resume-check.mjs'),...providers]).trim());
   const fake=['moved','noAnswer','newMessage','onlyOnce','cannotAsk','always','alwaysKey','alwaysForged','alwaysOff'];
-  for(const test of ['sandbox-start','review','review-git','old-jobs','publish','bridge-batch','github-app','risk','outgoing','always','gate']) {
+  for(const test of ['sandbox-start','review','review-git','merge','old-jobs','publish','bridge-batch','github-app','risk','outgoing','always','gate']) {
     const dest=join(out,test+'.mjs');
     command(join(root,'node_modules/.bin/esbuild'),[
       'src/'+test+'-check.ts','--bundle','--platform=node','--format=esm','--packages=external','--log-level=error','--outfile='+dest,

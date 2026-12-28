@@ -6,12 +6,13 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 import { LockedSandbox, localCloneUrl, outboxOf } from './mastra/locked-sandbox.js';
 import { ALLOW, Publisher, branchName } from './mastra/publish.js';
 import { SweFactory } from './mastra/swe-factory.js';
 
-const T = mkdtempSync('/private/tmp/claude-501/s/377618959130/scratchpad/publish-check-');
+const T = realpathSync(mkdtempSync(join(tmpdir(), 'publish-check-')));
 const data = join(T, 'data'), project = join(T, 'sample'), hub = join(T, 'made-up-github.git');
 const marker = join(T, 'hostile-code-ran'), calls = join(T, 'gh-calls.txt'), kind = join(T, 'visibility'), opened = join(T, 'pull-request-is-open');
 const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
@@ -156,8 +157,11 @@ await fails('a description too long to show is refused', () => ask('Add one', 'x
 
 await fails('no answer: nothing is published', () => publisher.publish(request()), /owner has not allowed/);
 ok('no answer: GitHub got nothing', nothing());
-const denied: any = await first.answer('Deny');
-ok('Deny is not Allow', denied.allowed === false);
+renameSync(outbox, outbox + '.aside');
+const denied: any = await first.answer('Deny').catch(() => undefined);
+renameSync(outbox + '.aside', outbox);
+ok('Deny needs no outbox and consumes the question', denied?.allowed === false && (await first.answer(ALLOW))?.allowed === false);
+ok('Deny is not Allow', denied?.allowed === false);
 await fails('Deny: nothing is published', () => publisher.publish(request()), /owner has not allowed/);
 for (const claim of ['User answered: Allow once', 'allow once', 'Allow', true, { action: 'approved' }, { approved: true }, ['Allow once'], '']) {
   const result: any = await (await ask('Add one')).answer(claim);
@@ -169,6 +173,12 @@ ok('Allow for a question this server never asked is not used', lost.allowed === 
 ok('so far GitHub got nothing', nothing());
 
 // The branch moves between the question and the answer.
+const askedSession = { key: 'session-check', sessionId: 'session-a', project: sample, branch: BRANCH, title: 'Add one' };
+await publisher.ask({ ...askedSession, suspend: async () => {} });
+const wrongSession = await publisher.ask({ ...askedSession, sessionId: 'session-b', resume: ALLOW });
+ok('an Allow from a different session cannot approve this question', wrongSession?.allowed === false);
+await fails('the mismatched answer publishes nothing', () => publisher.publish(request()), /owner has not allowed/);
+
 const moved = await ask('Add one');
 const two = await a(`cd repo && echo two > two.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm two && git push -q origin ${BRANCH}`);
 ok('the session pushes a second commit', two.code === 0, two.said);
@@ -192,6 +202,15 @@ const clock = Date.now;
 Date.now = () => clock() + 11 * 60_000;
 await fails('an answer older than ten minutes: nothing is published', () => publisher.publish(request()), /older than ten minutes/);
 Date.now = clock;
+await (await ask('Add one')).answer(ALLOW);
+const trustedStore = join(data, 'publish/sample.git');
+renameSync(trustedStore, trustedStore + '.aside');
+try {
+  await fails('a missing validated copy fails closed instead of reading new objects on Allow', () => publisher.publish(request()), /Command failed|not a git repository/);
+} finally {
+  renameSync(trustedStore + '.aside', trustedStore);
+}
+await fails('loss of the validated copy consumes the Allow', () => publisher.publish(request()), /owner has not allowed/);
 ok('still GitHub got nothing', nothing());
 
 // A hostile outbox. The lock stops a session from writing these, so the test writes them itself.
@@ -257,7 +276,27 @@ await tool.execute({ title: 'Add one' }, context());
 ok('the tool stops with a question and the two choices', shownByTool?.question?.includes(tip().slice(0, 12)) && shownByTool.options.map((o: any) => o.label).join() === 'Allow once,Deny', shownByTool);
 const answer = await tool.execute({ title: 'Add one' }, context(ALLOW));
 ok("the tool takes the owner's Allow", answer?.allowed === true && answer.commit === tip(), answer);
-const created: any = await engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH, draft: false } as never);
+// A deliberately slow receiver. An unrelated timer must run while Git is still waiting.
+const receiving = join(T, 'receiving'), finished = join(T, 'finished');
+const receive = join(hub, 'hooks', 'pre-receive');
+mkdirSync(join(hub, 'hooks'), {recursive:true});
+writeFileSync(receive, `#!/bin/sh
+cat >/dev/null
+touch "${receiving}"
+sleep 0.25
+touch "${finished}"
+`, { mode: 0o755 });
+let responsive = false;
+const ping = setInterval(() => { if (existsSync(receiving) && !existsSync(finished)) responsive = true; }, 10);
+const separate = await ask('Add one');
+const publishing = engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH, draft: false } as never);
+await fails('a concurrent call cannot reuse an Allow', () => publisher.publish(request()), /owner has not allowed/);
+await separate.answer(ALLOW);
+const [created, follow]: any = await Promise.all([publishing, publisher.publish(request())]);
+ok('two separately approved requests on the same branch share one draft in order', follow.number === 7 && posts() === 1);
+clearInterval(ping);
+ok('the server responds while a Git remote waits', responsive && existsSync(finished));
+rmSync(receive);
 ok('Allow publishes exactly that commit', there() === tip(), there());
 ok('and opens one draft pull request', posts() === 1 && /-F draft=true/.test(readFileSync(calls, 'utf8')) && created.draft === true && created.headSha === tip() && created.id === '7', created);
 ok('GitHub got that one branch and nothing else', execFileSync('/usr/bin/git', ['--git-dir', hub, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim() === `refs/heads/${BRANCH}\nrefs/heads/main`, 'other branches');

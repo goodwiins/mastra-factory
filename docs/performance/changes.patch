@@ -997,7 +997,7 @@ index 5439f73..7bbd0b1 100644
      const open: any[] = await this.#github([
        'api', '--method', 'GET', `repos/${input.github}/pulls`,
 diff --git a/src/mastra/review.ts b/src/mastra/review.ts
-index d90b244..4a6eb18 100644
+index 01f7d0b..b77ff07 100644
 --- a/src/mastra/review.ts
 +++ b/src/mastra/review.ts
 @@ -14,6 +14,8 @@ import { join } from 'node:path';
@@ -1058,7 +1058,7 @@ index d90b244..4a6eb18 100644
      }
      if (request.actor.type === 'agent' && card.stages[0] === review && sentBack(card, review) >= MOST_REVIEWS) {
        return refusal('forbidden', `${MOST_REVIEWS} reviews asked for changes. The card waits in Review until the owner has read the findings and moves it.`);
-@@ -119,41 +134,72 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
+@@ -119,15 +134,18 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
      if (this.#retrying) return;
      this.#retrying = true;
      try {
@@ -1085,6 +1085,8 @@ index d90b244..4a6eb18 100644
      } finally {
        this.#retrying = false;
      }
+@@ -156,27 +174,55 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
+     return (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) ? undefined : verdict.commitId;
    }
  
 -  /** Whether this chat's report "review" still waits, nobody works on the card, and its pull request is open. */
@@ -1155,7 +1157,7 @@ index d90b244..4a6eb18 100644
          const { name, pull } = found;
          await this.#options.lend(name, pull);
          const revision = await this.#attach(card, pull);
-@@ -165,13 +211,14 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
+@@ -188,13 +234,14 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
            ingress: { ...request.ingress, identity: `${request.ingress.identity}:pull-request-${pull.number}` },
          };
        } catch (error) {
@@ -1172,7 +1174,7 @@ index d90b244..4a6eb18 100644
        }
      }
    }
-@@ -180,8 +227,9 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
+@@ -203,8 +250,9 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
    async #find(card: Card) {
      const seen = new Set<string>();
      for (const { sessionId, branch } of Object.values(card.sessions)) {
@@ -1184,7 +1186,7 @@ index d90b244..4a6eb18 100644
        const pull = await this.#options.find(project.github, branch);
        if (pull) return { name: project.name, pull };
 diff --git a/src/mastra/swe-factory.ts b/src/mastra/swe-factory.ts
-index fc8a519..d1fd315 100644
+index 597d14d..da3cec4 100644
 --- a/src/mastra/swe-factory.ts
 +++ b/src/mastra/swe-factory.ts
 @@ -4,7 +4,7 @@
@@ -1202,10 +1204,10 @@ index fc8a519..d1fd315 100644
  import { Publisher } from './publish.js';
 -import { lendCommit, localCloneUrl } from './locked-sandbox.js';
 +import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
+ import { markReady, mergeFacts, squashMerge } from './github-merge.js';
+ import { Merger } from './merge.js';
  import { LocalReviews, ReviewBoardEngine } from './review.js';
- 
- type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
-@@ -154,10 +154,25 @@ export class SweFactory implements FactoryIntegration {
+@@ -156,10 +156,25 @@ export class SweFactory implements FactoryIntegration {
      removeRequestedReviewers: refuse,
    };
  
@@ -1232,7 +1234,7 @@ index fc8a519..d1fd315 100644
        projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
        find: openPullRequest,
      });
-@@ -376,7 +391,7 @@ export class SweFactory implements FactoryIntegration {
+@@ -391,7 +406,7 @@ export class SweFactory implements FactoryIntegration {
      if (!cards) throw new Error('The board is not ready.');
      const issues = new Set<string>();
      for (const { orgId, factoryProjectId } of places) {
@@ -1346,7 +1348,7 @@ index 4db0997..e44c7f4 100644
  ok('and opens one draft pull request', posts() === 1 && /-F draft=true/.test(readFileSync(calls, 'utf8')) && created.draft === true && created.headSha === tip() && created.id === '7', created);
  ok('GitHub got that one branch and nothing else', execFileSync('/usr/bin/git', ['--git-dir', hub, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim() === `refs/heads/${BRANCH}\nrefs/heads/main`, 'other branches');
 diff --git a/src/review-check.ts b/src/review-check.ts
-index b33040a..1183370 100644
+index 36209e0..dced30c 100644
 --- a/src/review-check.ts
 +++ b/src/review-check.ts
 @@ -5,6 +5,7 @@
@@ -1370,7 +1372,7 @@ index b33040a..1183370 100644
    if (down-- > 0) throw new Error('GitHub did not answer.');
    return github === GITHUB ? pickOpen(rows, branch) : undefined;
  };
-@@ -167,6 +172,11 @@ ok('a good review leaves the card approved in Review', answer === 'stays' && now
+@@ -179,6 +184,11 @@ ok('nor for an unknown pull request', !(await engine.approved('github:11:pull-re
  ok('both reviews are kept on this Mac', reviews.list({ sourceId: GITHUB, pullRequestId: '7' }).map(one => one.state).join() === 'changes-requested,approved' && readdirSync(join(data, 'reviews')).length === 1);
  ok('nothing was written to GitHub', published.length === 0, published);
  
@@ -1382,7 +1384,7 @@ index b33040a..1183370 100644
  // A later round must not review what the pull request was before.
  await human(card.id, 'execute');
  builder = await start(card.id, 'work', BRANCH);
-@@ -239,7 +249,9 @@ await queued();
+@@ -255,7 +265,9 @@ await queued();
  await engine.retry();
  ok('nor while GitHub is away', (await stage()) === 'execute');
  down = 0;
@@ -1392,7 +1394,7 @@ index b33040a..1183370 100644
  ok('a stuck card goes to Review by itself', (await stage()) === 'pr-review' && (await at(stuck.id)).metadata?.openPullRequestNumber === 12);
  ok('and one review starts there', (await queued()).split(',').filter(one => /factory-review/.test(one)).length === 1);
  await human(stuck.id, 'execute');
-@@ -247,6 +259,107 @@ await queued();
+@@ -263,6 +275,107 @@ await queued();
  await engine.retry();
  ok('a card that the owner moved back stays there', (await stage()) === 'execute');
  
