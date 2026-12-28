@@ -27,7 +27,7 @@ mkdir -p "$data/backups"
 mkdir "$new"
 # A backup that is not whole is worse than none.
 trap 'rm -rf "$new"' EXIT
-for file in factory.db factory.db-wal factory.db-shm secrets linear github phone.json always.json factories.json merge.json real-files.json reviews; do
+for file in factory.db factory.db-wal factory.db-shm secrets linear github phone.json always.json factories.json merge.json real-files.json reviews second-reviews; do
     [ ! -e "$data/$file" ] || cp -Rp "$data/$file" "$new/"
 done
 if running >/dev/null; then echo "The factory was started meanwhile, so this copy is not kept. Stop it and try again."; exit 1; fi

@@ -43,7 +43,7 @@ is('unknown changes in the main branch', 'owner', { moved: undefined });
 for (const file of [
   'supabase/migrations/20260101_x.sql', 'backend/alembic/versions/1.py', 'database/schema.sql', '.github/workflows/test-pipeline.yml', 'infrastructure/helm/a/values.yaml',
   'config/docker-compose/docker-compose.prod.yml', 'docker-compose.yml', 'compose.yaml', 'backend/Dockerfile', '.env.nous-home.example', '.infisical.json', '.gitleaks.toml',
-  'backend/docker/start-production.sh', '.macroscope/check-run-agents/a.md', '.travis.yml', 'payload/agents/a.md', 'skills/a/SKILL.md', '.codex/config.toml', 'codex/hooks.json', 'Tools/package.sh', 'scripts/ci/run.sh', 'scripts/deploy_dev.sh', 'vercel.json', 'trigger.config.ts', 'CLAUDE.md', 'backend/AGENTS.md', '.claude/settings.json', 'Makefile', 'deployment/a.txt', '.pre-commit-config.yaml',
+  'backend/docker/start-production.sh', '.macroscope/check-run-agents/a.md', '.travis.yml', 'payload/agents/a.md', 'skills/a/SKILL.md', '.codex/config.toml', 'codex/hooks.json', 'Tools/package.sh', 'scripts/ci/run.sh', 'scripts/deploy_dev.sh', 'vercel.json', 'trigger.config.ts', 'CLAUDE.md', 'backend/AGENTS.md', 'AGENTS.override.md', '.claude/settings.json', 'Makefile', 'deployment/a.txt', '.pre-commit-config.yaml',
 ]) is(file, 'owner', { files: ['frontend/src/App.tsx', file] });
 for (const file of ['backend/src/config/settings.py', 'frontend/src/lib/supabase/client.ts', 'docs/deploy.md', 'backend/tests/test_secret_scan.py']) console.log('NOTE', file, decide({ ...good, files: [file] }, commit, 'owner').act);
 
@@ -64,7 +64,7 @@ const merger = new Merger({
     during();
     return facts[number];
   },
-  owner: async () => 'owner',
+  owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any,
   ready: async (_source, number) => void done.push(`ready ${number}`),
   merge: async (_source, number, sha) => {
     if (number === '2') throw new Error('GitHub refused.');
@@ -118,7 +118,7 @@ facts = { 2: { ...good }, 3: { ...good } };
 let tried = 0;
 const slow = new Merger({
   data, approved: () => ['2', '3'].map(pullRequestId => ({ sourceId: 'made-up/other', pullRequestId, verdicts: [] })), commit: async () => commit, facts: async (_source, number) => facts[number],
-  owner: async () => 'owner', ready: async () => {}, merge: async () => { tried++; throw new Error('No answer.'); },
+  owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any, ready: async () => {}, merge: async () => { tried++; throw new Error('No answer.'); },
 });
 await slow.round();
 ok('no second merge in a round when GitHub does not answer the first', tried === 1, tried);

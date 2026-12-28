@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 
 import { list, pull, read } from './github.js';
 import { judge, replaced, type Check, type MergeFacts } from './merge.js';
+import { NotNow } from './second.js';
 
 type Raw = Record<string, any>;
 const run = promisify(execFile);
@@ -78,6 +79,20 @@ export async function mergeFacts(sourceId: string, number: string): Promise<Merg
     if (since?.files && since.files.length < 300) facts.moved = names(since.files);
   }
   return facts;
+}
+
+/** What the second reviewer needs to know about this commit of a pull request. */
+export async function changeOf(sourceId: string, number: string, commit: string) {
+  const [repository, id] = pull({ sourceId, pullRequestId: number });
+  const raw = await read(repository, `pulls/${id}`);
+  if (!raw || raw.state !== 'open') throw new NotNow('The pull request is not open.');
+  if (raw.head.sha.toLowerCase() !== commit) throw new NotNow('The pull request has newer commits.');
+  // An opinion on what it changes over another branch would not cover what a merge into the main branch brings.
+  if (raw.base.ref !== raw.base.repo.default_branch) throw new NotNow('The pull request does not go into the main branch.');
+  const between = await read(repository, `compare/${encodeURIComponent(raw.base.ref)}...${commit}`);
+  const baseId = between?.merge_base_commit?.sha as string | undefined;
+  if (!baseId) throw new Error('GitHub did not say where the change starts.');
+  return { baseId, title: String(raw.title ?? ''), body: String(raw.body ?? '') };
 }
 
 async function change(sourceId: string, number: string, verb: string, options: string[] = []) {

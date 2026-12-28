@@ -52,7 +52,9 @@ The factory and its iPhone link start when you log in, and again after a crash. 
 
 When a card's builder has opened a pull request, the card goes to **Review**. A review that asks for changes sends it back to **Building** with the findings. A good review leaves it in Review as approved, for you to merge. Reviews are kept on the card and in `.data/reviews`, never on GitHub. After three reviews that ask for changes, the card waits in Review until you move it. When a card with an open pull request did not go to Review, the server tries again every two minutes. The board does not let you drag it there. See `src/mastra/review.ts`.
 
-With `./merge.sh on`, the server marks an approved pull request ready and squash merges it into the main branch, at most one every two minutes. It does so only for the exact commit that was reviewed, when every check is green, there are no conflicts, nobody asked for changes on GitHub, and the main branch did not change the same files since. These always wait for you: database migrations, anything about CI, deployment, containers, infrastructure or secrets, and the agents' own rules. The label `hold` stops a merge too. `.data/logs/merges.log` says what was merged and why something waits. See `src/mastra/merge.ts`.
+With `./merge.sh on`, the server marks an approved pull request ready and squash merges it into the main branch, at most one every two minutes. It does so only for the exact commit that was reviewed, when every check is green, there are no conflicts, nobody asked for changes on GitHub, and the main branch did not change the same files since. A second reviewer, Codex, has to agree on the same commit. These always wait for you: database migrations, anything about CI, deployment, containers, infrastructure or secrets, and the agents' own rules. The label `hold` stops a merge too. `.data/logs/merges.log` says what was merged and why something waits. See `src/mastra/merge.ts`.
+
+The second review runs unless `./merge.sh` says off, also in a trial. When a reviewer here approves, Codex first reads the same commit in a throw-away copy that it cannot change. Problems it finds go to the reviewer, who checks them and sends the real ones back to **Building**. When the reviewer approves all the same, or Codex does not work, the merge waits for you. The changed code goes to OpenAI and counts toward your Codex limits. The answers are in `.data/second-reviews`. See `src/mastra/second.ts` and `src/mastra/codex.ts`.
 
 **Questions have a time limit.** When you do not answer an Allow or Deny question within 55 minutes, the action is refused and the question closes. The agent stops and says in the chat what waits for you. Send a message there to go on: you are then asked again.
 
@@ -123,6 +125,7 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 | `always.json` | What you chose to always allow. Each line is signed, so use `./always.sh` and do not edit it |
 | `factories.json` | Which factory belongs to which project, and whether its Linear project was connected. The server writes it. It is how you can rename a factory without getting a second one |
 | `reviews` | The reviews of pull requests |
+| `second-reviews` | What Codex said about them |
 | `logs` | `server.log`, `phone.log` and `merges.log` |
 | `backups` | What `./backup.sh` saved. It holds your keys too |
 | `home` | The home folder of the server, so that it does not find your own logins |

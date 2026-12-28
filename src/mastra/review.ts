@@ -344,6 +344,18 @@ export class LocalReviews {
     });
   }
 
+  /** Adds the second reviewer's findings where later reviewers and builders see them. A comment is no verdict. */
+  note(input: PullRequest, commitId: string, author: string, body: string) {
+    const before = this.list(input);
+    if (before.some(one => one.author === author && one.commitId === commitId)) return;
+    this.#add(input, { id: `this-mac-${before.length + 1}`, url: null, author, body, state: 'commented', commitId, submittedAt: new Date().toISOString() });
+  }
+
+  #add(input: PullRequest, review: Review) {
+    mkdirSync(join(this.#data, 'reviews'), { recursive: true });
+    writeFileSync(this.#file(input), JSON.stringify([...this.list(input), review], null, 2), { mode: 0o600 });
+  }
+
   /** `details` is what Mastra keeps on the card and gives to the builder. */
   create(input: Parameters<VersionControl['createReview']>[0]): Review & { details?: string } {
     if (!input.event) throw new Error('Give the review with its verdict: approve, request-changes or comment.');
@@ -358,8 +370,7 @@ export class LocalReviews {
       commitId: input.commitId ?? null,
       submittedAt: new Date().toISOString(),
     };
-    mkdirSync(join(this.#data, 'reviews'), { recursive: true });
-    writeFileSync(this.#file(input), JSON.stringify([...before, review], null, 2), { mode: 0o600 });
+    this.#add(input, review);
     const body = input.body?.trim();
     return body ? { ...review, details: body.length > LONGEST ? `${body.slice(0, LONGEST)}…` : body } : review;
   }

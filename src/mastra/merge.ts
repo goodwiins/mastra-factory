@@ -2,7 +2,8 @@
  * Merges a pull request that a review on this Mac approved, when nothing speaks against it.
  *
  * The rules come from the retired SWE factory: only the exact commit that was reviewed, every check green,
- * no code that changed underneath it, one merge at a time. What can reach the real database, the servers,
+ * no code that changed underneath it, one merge at a time, and a second reviewer from another company who
+ * agrees (`second.ts`). What can reach the real database, the servers,
  * the secrets or the checks themselves always waits for the owner.
  *
  * It is off until the data folder's merge.json says otherwise: `try` only logs what it would do, `on` does it.
@@ -12,6 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { Verdict } from './review.js';
+import { blocking, type Second } from './second.js';
 
 export type MergeFacts = {
   repositoryId: number;
@@ -43,6 +45,8 @@ export type MergeOptions = {
   commit: (externalId: string, verdicts: Verdict[]) => Promise<string | undefined>;
   facts: (sourceId: string, number: string) => Promise<MergeFacts | undefined>;
   owner: () => Promise<string>;
+  /** What the second reviewer says about this commit. It does not wait for a review that still runs. */
+  second: (sourceId: string, number: string, commit: string) => Promise<Second>;
   ready: (sourceId: string, number: string) => Promise<void>;
   merge: (sourceId: string, number: string, commit: string) => Promise<void>;
 };
@@ -56,7 +60,7 @@ const OWNERS = [
   /^\./,
   /^(payload|codex|infrastructure|deployment|config|nginx|monitoring)\//i,
   /(^|\/)(terraform|helm|kubernetes|k8s|charts|ci|deploy|docker|hooks|skills|secrets?)\//i,
-  /(^|\/)(Dockerfile[^/]*|[^/]*\.dockerfile|(docker-)?compose[^/]*\.ya?ml|docker-bake\.hcl|Makefile|CODEOWNERS|vercel\.json|trigger\.config\.\w+|codecov\.yml|AGENTS\.md|CLAUDE\.md|SKILL\.md|hooks\.json)$/i,
+  /(^|\/)(Dockerfile[^/]*|[^/]*\.dockerfile|(docker-)?compose[^/]*\.ya?ml|docker-bake\.hcl|Makefile|CODEOWNERS|vercel\.json|trigger\.config\.\w+|codecov\.yml|AGENTS(\.override)?\.md|CLAUDE(\.local)?\.md|SKILL\.md|hooks\.json)$/i,
   /(^|\/)\.(env|infisical|gitleaks|pre-commit|npmrc|argocd|coderabbit)[^/]*$/i,
   /(^|\/)[^/]*(secret|credential|deploy)[^/]*\.(sh|ya?ml|json|toml|env)$/i,
 ];
@@ -101,6 +105,25 @@ export function decide(facts: MergeFacts, commit: string, owner: string): Answer
 
 const AGAIN = 60 * 60_000;
 
+/** What the second reviewer's opinion means for a pull request that is otherwise ready. */
+export function agreed(second: Second): Answer | undefined {
+  if (second.state === 'approved') return undefined;
+  if (second.state === 'running') return { act: 'wait', why: 'The second review still runs.' };
+  if (second.state === 'failed') return { act: 'owner', why: `The second review did not work: ${second.why}` };
+  const problems = second.opinion.findings.filter(blocking).map(({ severity, file, line, problem }) => `[${severity}] ${file}:${line} ${problem}`);
+  return { act: 'owner', why: `${second.opinion.model} found ${problems.length === 1 ? 'a problem' : `${problems.length} problems`}: ${problems.join(' ')}` };
+}
+
+/** Read each time, so that `merge.sh off` counts at once. */
+export function mergeMode(data: string): 'off' | 'try' | 'on' {
+  try {
+    const { mode } = JSON.parse(readFileSync(join(data, 'merge.json'), 'utf8'));
+    return mode === 'on' || mode === 'try' ? mode : 'off';
+  } catch {
+    return 'off';
+  }
+}
+
 export class Merger {
   readonly #options: MergeOptions;
   /** What was last said about each pull request, so that the log has each thing once. */
@@ -115,14 +138,8 @@ export class Merger {
     this.#options = options;
   }
 
-  /** Read each time, so that `merge.sh off` counts at once. */
-  get mode(): 'off' | 'try' | 'on' {
-    try {
-      const { mode } = JSON.parse(readFileSync(join(this.#options.data, 'merge.json'), 'utf8'));
-      return mode === 'on' || mode === 'try' ? mode : 'off';
-    } catch {
-      return 'off';
-    }
+  get mode() {
+    return mergeMode(this.#options.data);
   }
 
   #say(name: string, text: string) {
@@ -138,7 +155,7 @@ export class Merger {
     if (this.#busy || this.mode === 'off') return;
     this.#busy = true;
     try {
-      const { approved, commit, facts: read, owner, ready, merge } = this.#options;
+      const { approved, commit, facts: read, owner, ready, merge, second } = this.#options;
       const all = approved().map(one => ({ ...one, name: `${one.sourceId}#${one.pullRequestId}` }));
       all.sort((a, b) => Number(this.#failed.has(a.name)) - Number(this.#failed.has(b.name)));
       for (const { sourceId, pullRequestId, verdicts, name } of all) {
@@ -155,7 +172,13 @@ export class Merger {
             this.#say(name, 'waits: No approval by the reviewer counts now, or someone still works on it.');
             continue;
           }
-          const { act, why } = decide(facts, commitId, await owner());
+          let { act, why } = decide(facts, commitId, await owner());
+          // Asked also when the merge waits for the owner anyway: both opinions help with that decision.
+          if (facts.headSha.toLowerCase() === commitId.toLowerCase()) {
+            const other = agreed(await second(sourceId, pullRequestId, commitId));
+            if (other && (act === 'ready' || act === 'merge')) ({ act, why } = other);
+            else if (act === 'owner') why += other ? ` ${other.why}` : ' Both reviewers approved it.';
+          }
           if (act === 'wait') this.#say(name, `waits: ${why}`);
           if (act === 'owner') this.#say(name, `needs you: ${why}`);
           if (act !== 'ready' && act !== 'merge') continue;
