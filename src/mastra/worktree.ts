@@ -22,10 +22,11 @@ const IGNORE = join(userInfo().homedir, '.config', 'git', 'ignore');
 export type Source = { name: string; path: string; base: string };
 type Entry = { path: string; branch?: string };
 
-const git = async (folder: string, ...args: string[]) =>
-  (await run('/usr/bin/git', ['-C', folder, '-c', 'core.hooksPath=/dev/null', '-c', `core.excludesFile=${IGNORE}`, ...args], {
+const start = (folder: string, ...args: string[]) =>
+  run('/usr/bin/git', ['-C', folder, '-c', 'core.hooksPath=/dev/null', '-c', `core.excludesFile=${IGNORE}`, ...args], {
     env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', LANG: 'en_US.UTF-8', GIT_TERMINAL_PROMPT: '0' }, timeout: 120_000, maxBuffer: 16 * 1024 * 1024,
-  })).stdout;
+  });
+const git = async (folder: string, ...args: string[]) => (await start(folder, ...args)).stdout;
 const works = (folder: string, ...args: string[]) => git(folder, ...args).then(() => true, () => false);
 
 /**
@@ -52,16 +53,30 @@ function inTurn<T>(main: string, work: () => Promise<T>): Promise<T> {
   return next;
 }
 
+const isLink = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+
+/** Those of these files that Git ignores in this folder. A file that the branch has in Git is not one of them. */
+async function ignoredIn(folder: string, names: string[]) {
+  // Git refuses all of them when one leads through a link. A branch with such a link brings its own files.
+  const direct = names.filter(name => !name.split('/').slice(0, -1).some((_, at, parts) => isLink(join(folder, ...parts.slice(0, at + 1)))));
+  if (!direct.length) return [];
+  const asked = start(folder, 'check-ignore', '-z', '--stdin');
+  asked.child.stdin!.on('error', () => {}); // Git ended before it read everything. Then `asked` fails too.
+  asked.child.stdin!.end(direct.join('\0'));
+  // Code 1 means that none of them is ignored.
+  return (await asked.catch(error => { if (error.code === 1) return { stdout: '' }; throw error; })).stdout.split('\0').filter(Boolean);
+}
+
 async function carry(main: string, copy: string) {
-  // Only files that Git ignores are copied, so none of them can end up in a commit. This is asked in the
-  // main folder: a rule such as `.claude/skills/` does not match in a copy where that folder is still missing.
+  // Only files that Git ignores are copied, so none of them can end up in a commit. The main folder tells which there
+  // are. The copy is asked too: its branch can have some of them in Git while the main folder is on an older commit.
   const ignored = (await git(main, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...CARRY)).split('\0').filter(Boolean);
-  for (const name of ignored) {
+  for (const name of await ignoredIn(copy, ignored)) {
     const from = join(main, name), to = join(copy, name);
     if (!existsSync(from)) continue; // A link that leads nowhere.
     // What a link leads to comes along, not the link itself: a copy may lack it, and a link would lead back to the
     // owner's files. Links are resolved first, because `cpSync` fails on some of them the second time.
-    if (lstatSync(to, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(to);
+    if (isLink(to)) rmSync(to);
     cpSync(realpathSync(from), to, { recursive: true, force: true, dereference: true, filter: path => existsSync(path) });
   }
 }

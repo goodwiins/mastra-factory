@@ -1,7 +1,7 @@
 /** Checks the copy of a project that each `-my-mac` session gets. Everything is made up. No network, no `claude`. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import * as copies from './mastra/worktree.js';
@@ -139,6 +139,33 @@ try {
   assert.deepEqual(await sweep(project, others, SECOND), []);
   assert.deepEqual(await sweep(project, others), [before]);
   console.log('PASS a copy that does not say who made it stays, until the factory that has its session takes it over');
+
+  // NOUS: the main folder is on an old commit that ignores these files, while newer branches keep some of them in Git.
+  const item = { id: id(14), branch: 'factory/item-14' }, newer = await copyFor(project, item);
+  writeFileSync(join(newer, '.gitignore'), '.claude/skills/*\n!.claude/skills/one/\n');
+  writeFileSync(join(newer, '.claude/settings.json'), '{"newer":1}');
+  rmSync(join(newer, '.claude/skills/one'), { recursive: true });
+  git(newer, 'add', '-A');
+  git(newer, 'commit', '-qm', 'keep the settings in Git, and drop a skill');
+  rmSync(join(newer, '.claude/skills/two'), { recursive: true });
+  for (let message = 0; message < 2; message++) await copyFor(project, item);
+  assert.equal(readFileSync(join(newer, '.claude/settings.json'), 'utf8'), '{"newer":1}');
+  assert(!existsSync(join(newer, '.claude/skills/one')));
+  assert.equal(readFileSync(join(newer, '.claude/skills/two/SKILL.md'), 'utf8'), 'linked');
+  assert.equal(git(newer, 'status', '--porcelain'), '');
+  console.log('PASS what the branch has in Git, or no longer ignores, is not replaced by an older file from the main folder');
+
+  // A branch can keep a link in place of the folder. Nothing is written through it.
+  rmSync(join(newer, '.claude/skills'), { recursive: true });
+  mkdirSync(join(newer, 'shared'));
+  writeFileSync(join(newer, 'shared/own.md'), 'own');
+  symlinkSync('../shared', join(newer, '.claude/skills'));
+  git(newer, 'add', '-A');
+  git(newer, 'commit', '-qm', 'link the skills');
+  await copyFor(project, item);
+  assert.deepEqual(readdirSync(join(newer, 'shared')), ['own.md']);
+  assert.equal(git(newer, 'status', '--porcelain'), '');
+  console.log('PASS nothing is copied through a link that the branch has');
 
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');
