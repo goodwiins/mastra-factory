@@ -1,0 +1,116 @@
+/** Checks the copy of a project that each `-my-mac` session gets. Everything is made up. No network, no `claude`. */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { copyFor, sweep } from './mastra/worktree.js';
+
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'factory-worktree-')));
+const main = join(temp, 'made up'), project = { name: 'made', path: main, base: 'main' };
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=Made Up', '-c', 'user.email=made@up.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const on = (folder: string) => git(folder, 'branch', '--show-current');
+
+try {
+  mkdirSync(join(main, '.claude/skills/one'), { recursive: true });
+  git(main, 'init', '-q', '-b', 'main');
+  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.claude/settings.json\n.claude/skills/\n.agents/\n.env\n');
+  writeFileSync(join(main, 'a.txt'), 'one\n');
+  writeFileSync(join(main, '.mcp.json'), '{}');
+  git(main, 'add', '-A');
+  git(main, 'commit', '-qm', 'start');
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":1}');
+  writeFileSync(join(main, '.claude/skills/one/SKILL.md'), 'skill');
+  writeFileSync(join(main, '.env'), 'KEY=made-up');
+  writeFileSync(join(main, 'a.txt'), 'the owner is editing this\n');
+
+  const [one, two] = await Promise.all([copyFor(project, { id: id(1), branch: 'factory/item-1' }), copyFor(project, { id: id(2), branch: 'factory/item-2' })]);
+  assert.notEqual(one, two);
+  assert.equal(on(one), 'factory/item-1');
+  assert.equal(on(two), 'factory/item-2');
+  assert.equal(on(main), 'main');
+  assert.equal(readFileSync(join(one, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(readFileSync(join(main, 'a.txt'), 'utf8'), 'the owner is editing this\n');
+  console.log('PASS two sessions get two copies, and the main folder is not touched');
+
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":1}');
+  assert(existsSync(join(one, '.claude/skills/one/SKILL.md')));
+  assert(!existsSync(join(one, '.env')));
+  assert.equal(git(one, 'status', '--porcelain'), '');
+  assert.equal(git(main, 'status', '--porcelain'), 'M a.txt');
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":2}');
+  writeFileSync(join(one, 'draft.txt'), 'mine');
+  assert.equal(await copyFor(project, { id: id(1), branch: 'factory/item-1' }), one);
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
+  assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
+  console.log('PASS ignored Claude settings come along and stay current, .env does not, and drafts stay');
+
+  // NOUS links some skills to a folder that Git ignores too. Every message brings them along again.
+  mkdirSync(join(main, '.agents/two'), { recursive: true });
+  writeFileSync(join(main, '.agents/two/SKILL.md'), 'linked');
+  symlinkSync('../../.agents/two', join(main, '.claude/skills/two'));
+  symlinkSync('../../.agents/two/SKILL.md', join(main, '.claude/skills/file.md'));
+  symlinkSync('../../nowhere', join(main, '.claude/skills/dead'));
+  for (let message = 0; message < 2; message++) await copyFor(project, { id: id(1), branch: 'factory/item-1' });
+  for (const name of ['two/SKILL.md', 'file.md']) {
+    assert.equal(readFileSync(join(one, '.claude/skills', name), 'utf8'), 'linked');
+    assert(realpathSync(join(one, '.claude/skills', name)).startsWith(one));
+  }
+  assert(!existsSync(join(one, '.claude/skills/dead')));
+  rmSync(join(one, '.claude/settings.json'));
+  symlinkSync(join(main, 'a.txt'), join(one, '.claude/settings.json'));
+  await copyFor(project, { id: id(1), branch: 'factory/item-1' });
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
+  assert.equal(readFileSync(join(main, 'a.txt'), 'utf8'), 'the owner is editing this\n');
+  assert.equal(git(one, 'status', '--porcelain'), '?? draft.txt');
+  console.log('PASS what a linked skill leads to comes along with each message, and no link leads back to the main folder');
+
+  assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
+  const older = join(main, '.worktrees/card');
+  git(main, 'worktree', 'add', '-q', '-b', 'factory/linear-old', older);
+  assert.equal(await copyFor(project, { id: id(4), branch: 'factory/linear-old' }), older);
+  console.log('PASS a branch that another worktree has is worked on there');
+
+  git(main, 'stash', '-q');
+  git(main, 'checkout', '-qb', 'factory/item-5');
+  await assert.rejects(copyFor(project, { id: id(5), branch: 'factory/item-5' }), /main folder/);
+  git(main, 'checkout', '-q', 'main');
+  assert.equal(on(await copyFor(project, { id: id(5), branch: 'factory/item-5' })), 'factory/item-5');
+  await assert.rejects(copyFor(project, { id: '../x', branch: 'factory/item-6' }), /session/);
+  await assert.rejects(copyFor(project, { id: id(6), branch: '--force' }), /branch name/);
+  console.log('PASS a branch in the main folder is refused, and so are odd names');
+
+  git(main, 'update-ref', 'refs/remotes/origin/main', 'main');
+  git(two, 'commit', '--allow-empty', '-qm', 'published');
+  git(main, 'update-ref', 'refs/remotes/origin/factory/item-7', 'factory/item-2');
+  const seven = await copyFor(project, { id: id(7), branch: 'factory/item-7' });
+  assert.equal(git(seven, 'rev-parse', 'HEAD'), git(two, 'rev-parse', 'HEAD'));
+  assert.throws(() => git(seven, 'config', '--get', 'branch.factory/item-7.merge'));
+  rmSync(seven, { recursive: true });
+  assert.equal(await copyFor(project, { id: id(7), branch: 'factory/item-7' }), seven);
+  assert.equal(on(seven), 'factory/item-7');
+  console.log('PASS a published branch is continued, and a deleted copy is made again');
+
+  const lost = await copyFor(project, { id: id(8), branch: 'factory/item-8' });
+  git(lost, 'checkout', '-q', '--detach');
+  git(lost, 'commit', '--allow-empty', '-qm', 'on no branch');
+  const removed = await sweep(project, async ({ session, branch }) => session === id(2) || branch === 'factory/item-5');
+  assert.deepEqual(removed, [seven]);
+  for (const kept of [one, two, lost, older]) assert(existsSync(kept));
+  assert(git(main, 'branch', '--list', 'factory/item-7'));
+  console.log('PASS only clean copies of ended sessions are removed, and their branches stay');
+
+  // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
+  const ignore = join(userInfo().homedir, '.config/git/ignore');
+  if (existsSync(ignore) && readFileSync(ignore, 'utf8').includes('**/.claude/settings.local.json')) {
+    writeFileSync(join(main, '.claude/settings.local.json'), '{"local":1}');
+    const nine = await copyFor(project, { id: id(9), branch: 'factory/item-9' });
+    assert.equal(readFileSync(join(nine, '.claude/settings.local.json'), 'utf8'), '{"local":1}');
+    assert.deepEqual(await sweep(project, async ({ session }) => session !== id(9)), [nine]);
+    console.log("PASS settings that only the owner's own ignore file names come along, and do not keep an old copy");
+  } else console.log("SKIP the owner's own ignore file has no rule for settings.local.json");
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}

@@ -289,6 +289,29 @@ for (const [want, tool, input] of inAuto) {
   if (got !== want) (failed++, console.log('FAIL auto', want, 'but', got, '|', input.command ?? tool, '|', JSON.stringify(found)?.slice(0, 160)));
 }
 
+// A chat with its own copy, which lies inside the owner's main folder, beside the copy of another session.
+const copy = path + '/.claude/worktrees/factory-mine', others = path + '/.claude/worktrees/factory-other';
+for (const folder of [copy + '/src', others]) mkdirSync(folder, { recursive: true });
+const inCopy: [string, string, Record<string, unknown>][] = [
+  [AUTO, 'Write', { file_path: copy + '/src/a.ts' }], [AUTO, 'Read', { file_path: path + '/src/a.ts' }],
+  [TIP, 'Write', { file_path: path + '/src/a.ts' }], [TIP, 'Edit', { file_path: others + '/x.ts' }], [TIP, 'Write', { file_path: '../../../src/a.ts' }],
+  [OWN, 'Edit', { file_path: copy + '/.claude/settings.json' }], [TIP, 'Edit', { file_path: path + '/.claude/settings.json' }], [TIP, 'Write', { file_path: path + '/.env' }],
+  ...([
+    [TIP, `rm ${path}/note.txt`], [TIP, `cd ${path} && rm note.txt`], [TIP, `rm -rf ${others}`], [TIP, `rm ${path}/.env`], [TIP, `mv ${path}/note.txt .`], [TIP, `cp src/a.ts ${path}/src/a.ts`],
+    [TIP, `sed -i '' 's/a/b/' ${path}/src/a.ts`], [TIP, `echo x | tee ${path}/note.txt`], [TIP, `echo x > ${path}/.env`], [TIP, `git --git-dir=${path}/.git --work-tree=${path} checkout main`],
+    [AUTO, `cp ${path}/note.txt .`], [AUTO, 'rm src/a.ts'], [AUTO, `rm ${copy}/src/a.ts`], [AUTO, `sed -n 1,5p ${path}/src/a.ts`], [AUTO, `cat ${path}/note.txt`], [AUTO, "sed -i '' 's/a/b/' src/a.ts"],
+    [AUTO, `${path}/backend/.venv/bin/python -m pytest`], [OWN, `rm ${path}/note.txt; git push origin work`],
+    [AUTO, 'git status'], [AUTO, 'git commit -m x'], [AUTO, 'git checkout --detach origin/main'], [AUTO, `git -C ${path} log -3`], [AUTO, `git -C ${path} worktree list`], [AUTO, `cd ${path} && git diff`],
+    [TIP, `git -C ${path} checkout main`], [TIP, `cd ${path} && git checkout main`], [TIP, `cd ${path} && git stash`], [TIP, `git -C ${others} commit -m x`], [TIP, `echo x > ${path}/src/a.ts`],
+    [OWN, 'git push origin work'], [OWN, `git -C ${path} push origin main`],
+  ] as const).map(([want, command]) => [want, 'Bash', { command }] as [string, string, Record<string, unknown>]),
+];
+for (const [want, tool, input] of inCopy) {
+  const found = autoRisk(tool, input, { cwd: copy, folders: [copy], main: [path], data, source });
+  const got = !found ? AUTO : 'ask' in found ? OWN : TIP;
+  if (got !== want) (failed++, console.log('FAIL copy', want, 'but', got, '|', input.command ?? input.file_path, '|', JSON.stringify(found)?.slice(0, 160)));
+}
+
 // The question shows hidden characters, line breaks and shortening, and marks Claude's words.
 const tricky = question('Bash', { command: 'echo ok\u202e\nrm x\u0007\u200b', description: 'Just\na harmless echo\u202e' }, 'deletes files', path);
 const long = question('Bash', { command: `echo ${'a'.repeat(3000)} && rm x` }, 'deletes files', path);

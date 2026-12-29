@@ -24,8 +24,22 @@ Read Mastra's [documentation](https://factory.mastra.ai/) or [watch the overview
 
 The server listens on this Mac only (127.0.0.1).
 
+### Sandboxes
+
+Agent commands run on this Mac under `sandbox-exec`, not in a container or virtual machine. Each session works in its own clone in `.data/sandboxes/<session>`. The lock denies everything by default:
+
+- **Write:** the session's folder and its own push outbox only.
+- **Read:** those two, system tools, and the Git data of the session's projects. The contents of your real working folders, including `.env` files, stay closed. File names and sizes are visible across the Mac.
+- **Network, keychain and other apps:** no access.
+
+A `git push` in a session goes to `.data/outbox/<session>`, not to GitHub. The server publishes that commit as a draft pull request only after you choose **Allow once**. See `src/mastra/locked-sandbox.ts` and `src/mastra/publish.ts`.
+
 > [!WARNING]
-> The lock does not cover the models whose names end in `-my-mac`. With those, Claude Code works in your real project folders, with your own settings and tools. `hooks/gate.mjs` sends each of its tool calls to the server first, and the server asks you about risky ones. That is a safety check, not a lock.
+> The lock does not cover the models whose names end in `-my-mac`. With those, Claude Code works as your user, with network access and your own settings and tools. `hooks/gate.mjs` sends each of its tool calls to the server first, and the server asks you about risky ones. Pushes and draft pull requests that you set to **Always allow** go out without a question. See `./always.sh`. That is a safety check, not a lock.
+
+In every factory, each `-my-mac` session works in its own Git worktree of the project, on the card's branch: `.claude/worktrees/factory-<session>`, or the worktree that already has that branch. This keeps agents out of each other's files, and the gate turns away the changes to your main folder that it can see. It is not a lock: a script that an agent runs can still reach that folder. `.env` files and installed packages are not in a worktree. A new worktree starts from what this Mac last fetched from GitHub, and the agent is told to fetch and move it forward before its first change.
+
+The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
 ## On this Mac
 

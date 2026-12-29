@@ -20,7 +20,7 @@ const built = join(root, 'checks');
 const names = readdirSync(join(root, 'src')).filter(file => file.endsWith('-check.ts')).map(file => file.slice(0, -'-check.ts'.length)).sort();
 
 /** The parts of `gate` that run with a stand-in for `claude`, so they cost nothing. */
-const FREE = ['script', 'always', 'alwaysKey', 'alwaysForged', 'alwaysOff', 'alwaysDraft', 'moved', 'noAnswer', 'newMessage', 'onlyOnce', 'cannotAsk'];
+const FREE = ['script', 'always', 'alwaysKey', 'alwaysForged', 'alwaysOff', 'alwaysDraft', 'moved', 'noAnswer', 'newMessage', 'onlyOnce', 'cannotAsk', 'alwaysCopy', 'inCopy', 'copyBusy'];
 
 /**
  * What is special about a check. One that is not listed here runs with the others, so a new check needs no entry.

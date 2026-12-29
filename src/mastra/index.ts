@@ -30,7 +30,7 @@ const claude = new ClaudeCode({
   data,
   secret: setting('STATE_SECRET'),
   port: Number(process.env.CLAUDE_PORT ?? 4113),
-  projects: session => engine.projectsOf(session),
+  projects: session => engine.placesOf(session),
   chats: { close: (...question) => chats.close(...question), status: () => chats.status() },
 });
 const engine: SweFactory = new SweFactory({
