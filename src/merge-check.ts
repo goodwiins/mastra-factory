@@ -139,5 +139,44 @@ const retry = new Merger({
 for (let i = 0; i < 4; i++) await retry.round();
 ok('two failures rotate so the second PR can recover', attempts.join() === '1,2,1,2', attempts);
 
+// A switch applies to work that has not started yet, including a paid second opinion.
+for (const [point, expected] of [
+  ['facts', 'facts'], ['owner', 'facts,owner'], ['opinion', 'facts,owner,opinion'],
+  ['trial', 'facts'], ['final check', 'facts,owner,opinion,final check'],
+]) {
+  const actions: string[] = [];
+  let checked = false;
+  turn(JSON.stringify({ mode: point === 'trial' ? 'try' : 'on' }));
+  const switchAt = (step: string) => {
+    actions.push(step);
+    if (step === point) turn('{"mode":"off"}');
+    if (step === 'facts' && point === 'trial') turn('{"mode":"on"}');
+  };
+  await new Merger({
+    data, reviews: reviews('1', '2'),
+    commit: async () => {
+      if (checked) switchAt('final check');
+      checked = true;
+      return commit;
+    },
+    facts: async () => { switchAt('facts'); return good; },
+    owner: async () => { switchAt('owner'); return 'owner'; },
+    second: async () => { switchAt('opinion'); return { state: 'approved' } as any; },
+    ready: async () => switchAt('ready'), merge: async () => switchAt('merge'),
+  }).round();
+  ok(`changing mode during ${point} stops this round before further work`, actions.join() === expected, actions);
+}
+
+turn('{"mode":"on"}');
+let requests = 0, merges = 0;
+const unavailable = new Merger({
+  data, reviews: reviews('8'), commit: async () => commit, facts: async () => ++requests === 1 ? undefined : good,
+  owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any,
+  ready: async () => {}, merge: async () => { merges++; },
+});
+await unavailable.round();
+await unavailable.round();
+ok('a missing PR is checked next round instead of being cached as closed for an hour', requests === 2 && merges === 1, { requests, merges });
+
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

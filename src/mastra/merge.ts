@@ -69,8 +69,8 @@ const SKIPS = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-check
 
 const GREEN = /^(success|skipped|neutral)$/;
 const FAILED = /^(failure|error|timed_out|startup_failure|action_required|cancelled|stale)$/;
-export const judge = (result: string | null | undefined): MergeFacts['checks'][number]['state'] =>
-  GREEN.test(result ?? '') ? 'green' : FAILED.test(result ?? '') ? 'failed' : 'pending';
+export const judge = (result: unknown): MergeFacts['checks'][number]['state'] =>
+  typeof result !== 'string' ? 'pending' : GREEN.test(result) ? 'green' : FAILED.test(result) ? 'failed' : 'pending';
 
 /** A cancelled check does not count when the same one ran again later. */
 export const replaced = (check: Check, checks: Check[]) =>
@@ -154,18 +154,27 @@ export class Merger {
 
   /** Looks at every approved pull request, and merges at most one: the next one is judged on the new main branch. */
   async round() {
-    if (this.#busy || this.mode === 'off') return;
+    if (this.#busy) return;
+    // Never upgrade a trial in flight. A changed setting starts with a fresh round.
+    const mode = this.mode;
+    if (mode === 'off') return;
     this.#busy = true;
     try {
       const { reviews, commit, facts: read, owner, ready, merge, second } = this.#options;
       const all = reviews.approved().map(one => ({ ...one, name: `${one.sourceId}#${one.pullRequestId}` }));
       all.sort((a, b) => (this.#failed.get(a.name) ?? 0) - (this.#failed.get(b.name) ?? 0));
       for (const { sourceId, pullRequestId, verdicts, name } of all) {
+        if (this.mode !== mode) return;
         if (Date.now() - (this.#closed.get(name) ?? 0) < AGAIN) continue;
         let merging = false;
         try {
           const facts = await read(sourceId, pullRequestId);
-          if (!facts?.open) {
+          if (this.mode !== mode) return;
+          if (!facts) {
+            this.#say(name, 'waits: GitHub did not return the pull request.');
+            continue;
+          }
+          if (!facts.open) {
             this.#failed.delete(name);
             this.#closed.set(name, Date.now());
             continue;
@@ -173,14 +182,17 @@ export class Merger {
           const externalId = `github:${facts.repositoryId}:pull-request:${pullRequestId}`;
           const unchanged = () => isDeepStrictEqual(verdicts, reviews.verdicts({ sourceId, pullRequestId }));
           const commitId = unchanged() && await commit(externalId, verdicts);
+          if (this.mode !== mode) return;
           if (!commitId) {
             this.#say(name, 'waits: No approval by the reviewer counts now, or someone still works on it.');
             continue;
           }
           let { act, why } = decide(facts, commitId, await owner());
+          if (this.mode !== mode) return;
           // Asked also when the merge waits for the owner anyway: both opinions help with that decision.
           if (facts.headSha.toLowerCase() === commitId.toLowerCase()) {
             const other = agreed(await second(sourceId, pullRequestId, commitId));
+            if (this.mode !== mode) return;
             if (other && (act === 'ready' || act === 'merge')) ({ act, why } = other);
             else if (act === 'owner') why += other ? ` ${other.why}` : ' Both reviewers approved it.';
           }
@@ -193,10 +205,11 @@ export class Merger {
             this.#say(name, 'waits: The review changed or a run started during this round.');
             continue;
           }
-          // Read again: the owner may have turned it off while GitHub was read.
-          const mode = this.mode;
-          if (mode === 'try') this.#say(name, act === 'ready' ? 'would be marked ready, then merged' : `would be merged at ${commitId}`);
-          if (mode !== 'on') continue;
+          if (this.mode !== mode) return;
+          if (mode === 'try') {
+            this.#say(name, act === 'ready' ? 'would be marked ready, then merged' : `would be merged at ${commitId}`);
+            continue;
+          }
           if (act === 'ready') {
             await ready(sourceId, pullRequestId);
             this.#say(name, 'marked ready for review');
