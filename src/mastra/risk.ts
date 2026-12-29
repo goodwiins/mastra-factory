@@ -14,6 +14,8 @@ export type Where = {
   cwd: string;
   /** The chat's own project folders. */
   folders: string[];
+  /** The owner's main folders of those projects, when the chat has copies of its own. */
+  main?: string[];
   /** The factory's data folder. It holds keys, so reading it also asks. */
   data: string;
   /** The factory's source folder. */
@@ -272,6 +274,23 @@ function bringsOver([verb, from = '', ...branches]: string[], where: Where) {
   }
 }
 const RG_RUNS = 'makes rg run another program';
+const IN_MAIN = "changes the owner's main project folder or another session's copy, and this chat has a copy of its own";
+/** Git commands that change nothing where they run. `fetch` only brings in what GitHub has. */
+const MAIN_READS = /^(status|diff|log|show|blame|grep|ls-files|ls-tree|ls-remote|rev-parse|rev-list|describe|shortlog|cat-file|merge-base|show-ref|for-each-ref|check-ignore|fetch|version|help)$/;
+/** A copy lies inside the main folder, so the chat's own copies are left out. */
+function inMain(path: string, where: Where) {
+  const at = real(path);
+  return !!where.main && within(at, where.main.map(real)) && !within(at, where.folders.map(real));
+}
+/** Commands that change every file they name, and those that only change the last one. Reading from the main folder is fine. */
+const CHANGES_EACH = /^(rm|rmdir|unlink|mv|tee|touch|mkdir|truncate|chmod)$/;
+const CHANGES_LAST = /^(cp|ln|install|rsync)$/;
+function changesMain(name: string, args: string[], where: Where) {
+  const files = args.filter(arg => !/^[-<>|]/.test(arg));
+  const each = CHANGES_EACH.test(name) || (name === 'sed' && has(args, /^-[nEr]*i/, '--in-place'));
+  const changed = each ? files : CHANGES_LAST.test(name) ? files.slice(-1) : [];
+  return changed.some(file => !/[$`]/.test(home(file, where.cwd)) && inMain(place(file, where), where));
+}
 const THROUGH_LINKS = "reads a locked agent's folder in a way that can follow a link that agent made";
 /** Options that make a plain reader follow links it meets below a folder. */
 const FOLLOWS: Record<string, RegExp> = {
@@ -310,6 +329,8 @@ function writing(word: string, where: Where) {
   if (star >= 0) word = word.slice(0, word.lastIndexOf('/', star) + 1) || '.';
   const path = place(word, where);
   if (within(path, [real(where.data), real(where.source)])) return "changes the factory's own folder";
+  // Before the kinds of file: auto mode may let a write to the main folder's `.env` through.
+  if (inMain(path, where)) return IN_MAIN;
   if (secretFile(path) || secretFile(word)) return 'changes a file that can hold secrets';
   if (ownRules(path) || ownRules(word)) return OWN_RULES;
   if (within(path, where.folders.map(real))) return undefined;
@@ -461,11 +482,16 @@ function git(args: string[], where: Where): string | undefined {
       const folder = place(rest.shift() ?? '', where);
       if (!within(folder, where.folders.map(real))) odd ??= 'uses git in a folder outside this chat';
       where = { ...where, cwd: folder };
-    } else if (/^--(git-dir|work-tree|exec-path)=/.test(option)) odd ??= 'points git at another folder';
+    } else if (/^--(git-dir|work-tree|exec-path)=/.test(option)) {
+      odd ??= 'points git at another folder';
+      const folder = place(option.slice(option.indexOf('=') + 1), where);
+      if (inMain(folder, where)) where = { ...where, cwd: folder };
+    }
   }
   const [verb = '', ...more] = rest;
   const names = plain(more);
   if (verb === 'push') return 'pushes to a remote';
+  if (inMain(where.cwd, where) && !MAIN_READS.test(verb) && !(verb === 'worktree' && names[0] === 'list')) return IN_MAIN;
   if (odd) return odd;
   if (verb === 'merge' || verb === 'pull' || verb === 'rebase') return 'merges or rewrites commits';
   if (verb === 'clean') return has(more, /^-[a-zA-Z]*n/, '--dry-run') ? undefined : 'deletes files that git does not track';
@@ -616,7 +642,8 @@ function command(words: Command, where: Where, piped = false): string | undefine
   // What is sent out counts before anything else about the command, so that nothing else hides it.
   const inner = WRAPPERS.test(name) ? args.findIndex(arg => /^(git|gh)$/.test(basename(arg))) : -1;
   const sent = name === 'git' ? git(args, where) : name === 'gh' ? github(args) : inner >= 0 ? command(args.slice(inner), { ...where }, piped) : undefined;
-  if (sent && SENDS.test(sent)) return sent;
+  if (sent && (SENDS.test(sent) || sent === IN_MAIN)) return sent;
+  if (changesMain(name, args, where)) return IN_MAIN;
   const scripts = name === 'sed' ? sedScripts(args).filter(index => onlyShows(args[index]!)) : [];
   // `cd` and `:` read nothing themselves. What follows a `cd` is judged in the new folder.
   const by = reader || /^(cd|pushd|:)$/.test(name) ? 'plain' : name;
@@ -899,7 +926,7 @@ const OWNER =
   /(^|, which |, and so maybe )(pushes |changes something on GitHub|reads or changes the GitHub login|publishes |reads the factory's|changes the factory's|changes the rules Claude Code works under)|whose name says it ships/;
 const SENDS = /^(pushes to a remote|changes something on GitHub|reads or changes the GitHub login)/;
 /** What auto mode cannot know: a locked agent can leave a trap in its folder. There is a safe way, so nobody is asked. */
-const LOCKED = [GIT_IN_SANDBOX, IN_SANDBOX, THROUGH_LINKS, FROM_SANDBOX];
+const LOCKED = [GIT_IN_SANDBOX, IN_SANDBOX, THROUGH_LINKS, FROM_SANDBOX, IN_MAIN];
 const SAFE_WAY =
   'Not run, and nobody was asked. To use work from a locked agent\'s folder, first bring its branch into the project with `git fetch <that folder> <branch>:<branch>` as a command of its own, with the path written out and no options, then work with the branch there. Reading single files in that folder with Read, cat or grep also works.';
 /** Shows that a command may publish, for one that this file cannot read with certainty, such as a script on the command line. */
@@ -943,6 +970,7 @@ export function autoRisk(tool: string, input: Record<string, unknown> | undefine
   const reason = risk(tool, input, { ...where, auto: true });
   if (!reason) return undefined;
   if (OWNER.test(reason)) return { ask: reason };
+  if (reason === IN_MAIN) return { advice: `It ${reason}. Not run, and nobody was asked. Do the same in ${where.folders.join(' or ')}.` };
   if (LOCKED.includes(reason)) return { advice: `It ${reason}. ${SAFE_WAY}` };
   if (tool.startsWith('mcp__') && TOOL_PUBLISHES.test(tool.split('__').slice(2).join('_'))) return { ask: `${reason}, and may publish something` };
   return typeof input?.command === 'string' && mayPublish(input.command, { ...where, auto: true }) ? { ask: `${reason}, and may publish something` } : undefined;
