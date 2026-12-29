@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { copyFor, sweep } from './mastra/worktree.js';
 
@@ -101,6 +101,16 @@ try {
   for (const kept of [one, two, lost, older]) assert(existsSync(kept));
   assert(git(main, 'branch', '--list', 'factory/item-7'));
   console.log('PASS only clean copies of ended sessions are removed, and their branches stay');
+
+  // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
+  const ignore = join(userInfo().homedir, '.config/git/ignore');
+  if (existsSync(ignore) && readFileSync(ignore, 'utf8').includes('**/.claude/settings.local.json')) {
+    writeFileSync(join(main, '.claude/settings.local.json'), '{"local":1}');
+    const nine = await copyFor(project, { id: id(9), branch: 'factory/item-9' });
+    assert.equal(readFileSync(join(nine, '.claude/settings.local.json'), 'utf8'), '{"local":1}');
+    assert.deepEqual(await sweep(project, async ({ session }) => session !== id(9)), [nine]);
+    console.log("PASS settings that only the owner's own ignore file names come along, and do not keep an old copy");
+  } else console.log("SKIP the owner's own ignore file has no rule for settings.local.json");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

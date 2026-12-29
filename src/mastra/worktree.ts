@@ -7,6 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, realpathSync, rmSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -15,11 +16,14 @@ const SESSION = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 /** What Claude Code reads from a project. Projects may keep these out of Git, and then a new worktree lacks them. */
 const CARRY = ['.mcp.json', '.claude/mcp.json', '.claude/settings.json', '.claude/settings.local.json', '.claude/agents', '.claude/commands', '.claude/skills'];
 
+/** The owner's own ignore file. This server has another home folder, so Git does not find it by itself. */
+const IGNORE = join(userInfo().homedir, '.config', 'git', 'ignore');
+
 export type Source = { name: string; path: string; base: string };
 type Entry = { path: string; branch?: string };
 
 const git = async (folder: string, ...args: string[]) =>
-  (await run('/usr/bin/git', ['-C', folder, '-c', 'core.hooksPath=/dev/null', ...args], {
+  (await run('/usr/bin/git', ['-C', folder, '-c', 'core.hooksPath=/dev/null', '-c', `core.excludesFile=${IGNORE}`, ...args], {
     env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', LANG: 'en_US.UTF-8', GIT_TERMINAL_PROMPT: '0' }, timeout: 120_000, maxBuffer: 16 * 1024 * 1024,
   })).stdout;
 const works = (folder: string, ...args: string[]) => git(folder, ...args).then(() => true, () => false);
