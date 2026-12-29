@@ -58,6 +58,8 @@ The second review runs unless `./merge.sh` says off, also in a trial. When a rev
 
 **Questions have a time limit.** When you do not answer an Allow or Deny question within 55 minutes, the action is refused and the question closes. The agent stops and says in the chat what waits for you. Send a message there to go on: you are then asked again.
 
+**A chat stays at work until the work in its background ends too.** With the `-my-mac` models an agent can start other agents or long commands and end its answer before they are done. The chat then goes on by itself, and can still ask you something. Press Stop to end it earlier.
+
 **New sessions start from the newest commits on GitHub.** The server downloads them with your `gh` login, at most every five minutes per project, into its own copy. Your project folders are not touched. Without a connection, a session starts from the last known commits, and `.data/logs/server.log` has a line that starts with `[mirror]`.
 
 **Do not edit files in `src` while the factory runs in watch mode, which is the default.** Each change restarts the server at once. That stops the agents that are working and drops the questions that are waiting. Switching this folder to another branch or commit changes `src` too. To install a change:

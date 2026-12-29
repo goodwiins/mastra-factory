@@ -286,7 +286,12 @@ class Run {
     child.stdin!.on('error', () => {});
     if (open) this.say(input);
     else child.stdin!.end(input);
-    // Set when Claude Code ended a turn with a message of the owner still unread. It answers that one next.
+    // Agents and commands that Claude Code started and does not wait for. It takes another turn when one of them ends.
+    let background: string[] = [];
+    // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
+    let worked = false;
+    // Set when Claude Code ended a turn that may not be its last: a message of the owner is still unread, and it answers that
+    // one next, or there was work in the background. A question that comes from there can only be asked in an open turn.
     let last: (() => void) | undefined;
     createInterface({ input: child.stdout! }).on('line', line => {
       let event;
@@ -297,6 +302,10 @@ class Run {
       }
       if (event.session_id) this.conversation = event.session_id;
       if (event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
+      // Each such event has the whole list. What is `ambient` is not part of the work.
+      if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
+        background = event.tasks.filter((task: { ambient?: boolean }) => !task.ambient).map((task: { description?: string }) => String(task.description ?? '').split('\n')[0]!.slice(0, 160));
+      if (background.length) worked = true;
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -338,8 +347,9 @@ class Run {
       // Without more to read, `claude` ends by itself, after it answered what it has already been given.
       if (this.open) child.stdin!.end();
       this.open = false;
-      last = this.#unread.size && !event.is_error ? end : undefined;
+      last = (this.#unread.size || worked) && !event.is_error ? end : undefined;
       if (!last) end();
+      else if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
     child.on('close', code => {
@@ -657,6 +667,8 @@ export class ClaudeCode {
             LANG: 'en_US.UTF-8',
             PATH: `${home}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
             MCP_TOOL_TIMEOUT: String(WAIT),
+            // Claude Code stops its agents in the background after 10 minutes, also one whose question still waits for the owner.
+            CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(WAIT),
           },
         },
       );

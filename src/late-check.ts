@@ -33,7 +33,12 @@ const ok = (name: string, good: unknown, detail: unknown = '') => {
 /** Fails instead of hanging when something never comes. */
 const soon = <Value>(what: Promise<Value>, ms = 15_000) => Promise.race([what, sleep(ms).then(() => undefined)]);
 
-/** It "calls" `rm dummy.txt`, runs the gate for it as Claude Code does, and says what the gate said. With `slow` it then works on. */
+/**
+ * It "calls" `rm dummy.txt`, runs the gate for it as Claude Code does, and says what the gate said. With `slow` it then works on.
+ * With `background` it first ends a turn while something of it still runs, as Claude Code does with its agents. With `quiet`
+ * nothing comes after that turn, with `short` the work is over just before that turn is, and with `ambient` what runs is not
+ * part of the work.
+ */
 const claude = join(T, 'claude');
 writeFileSync(join(T, 'claude.mjs'), `import { spawn } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
@@ -46,6 +51,16 @@ const speak = text => say({ type: 'stream_event', event: { type: 'content_block_
 for await (const line of createInterface({ input: process.stdin })) {
   const { uuid, message } = JSON.parse(line);
   say({ type: 'user', isReplay: true, uuid, message });
+  if (message.content.includes('background')) {
+    const ambient = message.content.includes('ambient');
+    say({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'a', task_type: 'local_agent', description: 'Reads the code', ambient }] });
+    speak('STARTED.');
+    if (message.content.includes('short')) say({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+    say({ type: 'result', is_error: false, result: 'x', usage: {} });
+    await new Promise(done => setTimeout(done, ambient ? 60_000 : 1_000));
+    if (message.content.includes('quiet')) process.exit(0);
+    say({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  }
   const child = spawn('/bin/sh', ['-c', hook.command]);
   let why = '';
   child.stderr.on('data', data => (why += data));
@@ -97,10 +112,10 @@ async function ask(port: number, order = 'go') {
   const session = randomUUID(), made = project();
   places.set(session, made.path);
   const messages: any[] = [{ role: 'user', content: order }];
-  const { calls } = await post(port, session, messages);
+  const first = await post(port, session, messages), { calls } = first;
   const answer = (said: string) =>
     post(port, session, [...messages, { role: 'assistant', content: '', tool_calls: calls }, { role: 'tool', tool_call_id: calls[0]?.id, content: JSON.stringify({ content: `User answered: ${said}`, isError: false }) }]);
-  return { session, call: calls[0]?.id as string, name: calls[0]?.function.name, answer, ...made };
+  return { session, call: calls[0]?.id as string, name: calls[0]?.function.name, first, answer, ...made };
 }
 
 /** Part one: this file plays Mastra. */
@@ -161,6 +176,19 @@ await sleep(WAIT + 1_500);
 ok('a run that waits for a late answer is listed', (await listed()) === 1, await listed());
 await sleep(HOLD + 1_000);
 ok('but not for ever', (await listed()) === 0, await listed());
+
+/** Work that goes on in the background after a turn of Claude Code. */
+const five = await ask(4413, 'background');
+ok('a question that comes after a turn, from background work, is asked in the chat', five.name === 'ask_user' && /STARTED/.test(five.first.words) && !five.first.error, five.first);
+const go = await soon(five.answer('Allow once'));
+ok('its answer counts, and what Claude says then reaches the chat', !five.there() && /KUMQUAT it ran/.test(go?.words ?? '') && !go?.error, go);
+const short = await ask(4413, 'background short');
+ok('also when that work was over just before the turn was', short.name === 'ask_user' && /STARTED/.test(short.first.words) && !short.first.error, short.first);
+await soon(short.answer('Deny'));
+const six = await ask(4413, 'background quiet');
+ok('background work that ends without a word ends the turn too', /STARTED/.test(six.first.words) && !six.first.calls.length && !six.first.error, six.first);
+const seven = await soon(ask(4413, 'background ambient'), 5_000);
+ok('what is not part of the work does not hold the turn', /STARTED/.test(seven?.first.words ?? '') && !seven?.first.calls.length && !seven?.first.error, seven?.first);
 
 /** Part two: Mastra's own chat, with this connector as its model. */
 const session = randomUUID(), real = project();
