@@ -20,7 +20,7 @@ const OWN = 'anthropic/claude-opus-5-6', MAC = 'claude-code/opus-my-mac';
 const model = (id: string) => ({ id, provider: id.split('/')[0]!, modelName: id.split('/').slice(1).join('/'), hasApiKey: true });
 
 /** A factory with two repositories, and a chat that was opened in the second one. */
-async function factory({ inEnvironment, models = [OWN, MAC] }: { inEnvironment: boolean; models?: string[] }) {
+async function factory({ inEnvironment, models = [OWN, MAC], tenantCatalog }: { inEnvironment: boolean; models?: string[]; tenantCatalog?: object }) {
   const control = new SourceControlStorageInMemory('swe-factory');
   const installation = await control.installations.upsert({ orgId, connectedByUserId: userId, externalId: 'this-mac' });
   const connection = await control.connections.create({ orgId, factoryProjectId, installationId: installation.id, createdByUserId: userId });
@@ -41,6 +41,8 @@ async function factory({ inEnvironment, models = [OWN, MAC] }: { inEnvironment: 
     sendSignal: () => ({ accepted: Promise.resolve() }),
   };
   const controller = {
+    // Otherwise Mastra asks the internet for its own models too.
+    gatewayServedByHost: true,
     listAvailableModels: async () => models.map(model),
     getSession: async () => live,
     createSession: async () => live,
@@ -51,9 +53,9 @@ async function factory({ inEnvironment, models = [OWN, MAC] }: { inEnvironment: 
     { orgId, userId, factoryProjectId, sessionId: chat, threadId: chat, interactive: true } as never,
     {
       sessions: createSourceControlSessionLookup([control] as never),
-      sessionModel: { projects: { getById: async () => ({ orgId, modelScope: 'user' }) } },
+      sessionModel: { projects: { getById: async () => ({ id: factoryProjectId, orgId, modelScope: 'hybrid' }) }, tenantCatalog },
       messaging: async () => ({ controller }),
-      workItems: { findActiveRunBindingForSession: async () => null },
+      workItems: { findActiveRunBindingForSession: async () => null, findRunBindingByThread: async () => null },
     } as never,
   ) as unknown as Record<string, { execute: (input: object, context: object) => Promise<unknown> }>;
   const call = async (name: string, input: object) => {
@@ -99,6 +101,25 @@ for (const [name, input] of [['factory_start_session', { prompt: 'look', model: 
   const other = await resold.call(name, input);
   ok(`${name} does not take a named provider's model from another provider`, other.error.startsWith(`Unknown model ${OWN}.`) && !resold.used.length && !resold.started().length, { other, used: resold.used });
 }
+
+// The running factory makes its list in another way: from the owner's stored keys, and from custom providers such as `claude-code`.
+const stored = await factory({
+  inEnvironment: false,
+  models: [OWN, 'openai/gpt-made-up'],
+  tenantCatalog: {
+    credentials: { listCredentials: async () => [{ scope: 'user', provider: 'anthropic', credential: { type: 'api_key', key: 'made-up' } }] },
+    customProviders: { ensureReady: async () => {}, list: async () => [{ providerId: 'claude-code', url: 'http://127.0.0.1:1/v1', userId, models: ['opus-my-mac'] }] },
+  },
+});
+const listed = await stored.call('factory_switch_session_model', { sessionId: chat });
+ok('with stored keys, the list has the models of those keys and of custom providers', JSON.stringify((listed.result as { models?: string[] })?.models) === JSON.stringify([OWN, MAC]), listed);
+for (const [wanted, id] of [['claude-opus-5-6', OWN], ['opus-my-mac', MAC], [MAC, MAC], [undefined, MAC]] as const) {
+  stored.used.length = 0;
+  const one = await stored.call('factory_start_session', { prompt: 'look', model: wanted });
+  ok(`there ${wanted ?? 'no model'} starts a side session on ${id}`, !one.error && stored.used.at(-1) === id, { one, used: stored.used });
+}
+const keyless = await stored.call('factory_start_session', { prompt: 'look', model: 'openai/gpt-made-up' });
+ok('and a model without a key is refused', /^Model openai\/gpt-made-up exists, but/.test(keyless.error), keyless);
 
 console.log(bad ? `${bad} FAILED` : 'all passed');
 process.exit(bad ? 1 : 0);
