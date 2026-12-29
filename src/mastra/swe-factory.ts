@@ -20,9 +20,9 @@ import { Publisher } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
-import { Merger, mergeMode } from './merge.js';
+import { Merger, mergeMode, mergeSetting } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
-import { report, SecondReviews, type Reader } from './second.js';
+import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -100,6 +100,10 @@ export class SweFactory implements FactoryIntegration {
 
   diagnostics() {
     return { connected: Boolean(this.#places) && !this.#problem };
+  }
+
+  reviewStatus() {
+    return this.#second.status();
   }
 
   get #control() {
@@ -185,9 +189,15 @@ export class SweFactory implements FactoryIntegration {
 
   /** Codex reads the commit in a throw-away copy of the project's mirror, which has it since the card went to Review. */
   readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
+    const setting = mergeSetting(this.#data);
+    if (!setting) throw new ReviewOff();
     const project = this.projects().find(({ github }) => github === sourceId);
     if (!project) throw new Error('This server no longer has this project.');
-    return codex({ repository: join(this.#data, 'mirrors', `${project.name}.git`), objects: join(project.path, '.git', 'objects'), commitId, earlier, ...(await changeOf(sourceId, pullRequestId, commitId)) });
+    const change = await changeOf(sourceId, pullRequestId, commitId);
+    return codex({
+      repository: join(this.#data, 'mirrors', `${project.name}.git`),
+      objects: join(project.path, '.git', 'objects'), commitId, earlier, ...change,
+    }, setting.current);
   };
 
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
