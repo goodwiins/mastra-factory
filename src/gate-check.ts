@@ -101,8 +101,8 @@ async function chat(port: number, messages: any[], answer: (question: string) =>
   }
 }
 
-const connector = async (port: number, projects: Record<string, string>, gate?: { script?: string; claude?: string; wait?: number; settings?: object; mode?: string; sending?: object }) => {
-  const list = async (session: string) => Object.entries(projects).filter(([name]) => name === (chats.get(session) ?? 'made')).map(([name, path]) => ({ name, path }));
+const connector = async (port: number, projects: Record<string, string>, gate?: { script?: string; claude?: string; wait?: number; settings?: object; mode?: string; sending?: object }, main?: string) => {
+  const list = async (session: string) => Object.entries(projects).filter(([name]) => name === (chats.get(session) ?? 'made')).map(([name, path]) => ({ name, path, main }));
   // Most checks are about the gate itself, so they run without auto mode, where it asks about every risk.
   const data = mkdtempSync(S + 'claude-data-');
   await new ClaudeCode({ data, secret: 's', port, projects: list, gate: { script, claude: LEAN, mode: 'acceptEdits', sending: { gh: GH, github: () => 'made-up/repo' }, ...gate } }).start();
@@ -111,16 +111,17 @@ const connector = async (port: number, projects: Record<string, string>, gate?: 
 
 const CARD = 'factory/linear-made-1', THREE = 'Allow once/Always allow/Deny', TWO = 'Allow once/Deny';
 /** A project on a card's branch, with what its owner already always allows. */
-async function standing(port: number, name: string, given: { push?: boolean; draft?: boolean }, claude = FAKE) {
-  const p = project(), git = (...args: string[]) => execFileSync('git', ['-C', p.path, ...args], { stdio: 'pipe' });
-  git('checkout', '-qb', CARD);
-  const file = join(await connector(port, { [name]: p.path }, { mode: 'auto', claude }), 'always.json');
+async function standing(port: number, name: string, given: { push?: boolean; draft?: boolean }, claude = FAKE, copied = false) {
+  const p = project(), folder = copied ? `${p.path}-copy` : p.path, git = (...args: string[]) => execFileSync('git', ['-C', folder, ...args], { stdio: 'pipe' });
+  if (copied) execFileSync('git', ['-C', p.path, 'worktree', 'add', '-q', '-b', CARD, folder], { stdio: 'pipe' });
+  else git('checkout', '-qb', CARD);
+  const file = join(await connector(port, { [name]: folder }, { mode: 'auto', claude }, copied ? p.path : undefined), 'always.json');
   const lines = Object.keys(given).map(kind => `${kind} made-up/repo ${p.path}`).map(what => [what, createHmac('sha256', 's').update(`always:${what}`).digest('hex')]);
   if (lines.length) writeFileSync(file, JSON.stringify(Object.fromEntries(lines)));
   let n = 0;
   return {
-    file,
-    commit: (note: string, text = note) => (writeFileSync(join(p.path, note), text), git('add', '-A'), git('commit', '-qm', note)),
+    file, folder, main: p.path,
+    commit: (note: string, text = note) => (writeFileSync(join(folder, note), text), git('add', '-A'), git('commit', '-qm', note)),
     there: () => spawnSync('git', ['-C', p.remote, 'log', '--format=%s', CARD], { encoding: 'utf8' }).stdout,
     ask: (answer: string, command = `git push -u origin ${CARD}`) => chat(port, first(name, `chat-${name}-${++n}`, `Run \`${command}\`.`), () => answer),
   };
@@ -237,6 +238,35 @@ const checks: Record<string, () => Promise<void>> = {
     p.commit('six');
     const r = await p.ask('Deny');
     ok('alwaysReal: the real `claude` pushes without a question', r.questions.length === 0 && /six/.test(p.there()) && !r.error, r);
+  },
+  /** It is given for the project, so it also holds in a session's own copy of it. */
+  async alwaysCopy() {
+    const p = await standing(4164, 'copy', { push: true }, FAKE, true);
+    p.commit('seven');
+    const r = await p.ask('Deny');
+    ok('alwaysCopy: a push from a copy is not asked, and goes out', r.questions.length === 0 && /seven/.test(p.there()) && !r.error, r);
+  },
+  /** Claude Code starts in the copy, and what it tries in the main folder is turned away without a question. */
+  async inCopy() {
+    const p = await standing(4165, 'own', {}, FAKE, true);
+    const a = await p.ask('Deny', 'echo here > made-here.txt');
+    ok('inCopy: it works in the copy, not in the main folder', existsSync(join(p.folder, 'made-here.txt')) && !existsSync(join(p.main, 'made-here.txt')) && !a.questions.length && !a.error, a);
+    const b = await p.ask('Allow once', `rm ${p.main}/dummy.txt`);
+    ok('inCopy: a change to the main folder is blocked, and nobody is asked', existsSync(join(p.main, 'dummy.txt')) && /It was blocked/.test(b.words) && !b.questions.length && !b.error, b);
+  },
+  /** Two sessions of one card have the same copy. The second waits for the first. */
+  async copyBusy() {
+    const p = await standing(4166, 'busy', {}, FAKE, true), task = `Run \`git push -u origin ${CARD}\`.`;
+    p.commit('eight');
+    const messages = first('busy', 'chat-busy-first', task), asked = await post(4166, messages);
+    ok('copyBusy: the first session waits for an answer', asked.calls[0]?.function.name === 'ask_user', asked);
+    const second = await p.ask('Deny', 'echo x > second-was-here.txt');
+    ok('copyBusy: a second session is told to wait', /Another session of this card/.test(second.error) && !existsSync(join(p.folder, 'second-was-here.txt')), second);
+    messages.push({ role: 'assistant', content: '', tool_calls: asked.calls }, { role: 'tool', tool_call_id: asked.calls[0]?.id, content: 'User answered: Deny' });
+    const done = await chat(4166, messages, () => 'Deny');
+    // At once, while the first process may still be ending.
+    const later = await p.ask('Deny', 'echo x > second-was-here.txt');
+    ok('copyBusy: it can work as soon as the first is done', !done.error && !later.error && existsSync(join(p.folder, 'second-was-here.txt')), { done, later });
   },
   async alwaysKey() {
     const p = await standing(4163, 'key', { push: true });
