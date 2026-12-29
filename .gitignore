@@ -14,3 +14,6 @@ src/mastra/public/
 *.duckdb.wal
 
 .data/
+
+# Built by `npm run checks:build`.
+checks/

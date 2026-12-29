@@ -9,8 +9,8 @@
     "check": "tsc --noEmit",
     "build": "mastra build",
     "start": "mastra start",
-    "db:up": "docker compose up -d --wait",
-    "db:down": "docker compose down"
+    "checks:build": "node checks.mjs build",
+    "checks": "node checks.mjs"
   },
   "keywords": [],
   "author": "",
@@ -21,15 +21,14 @@
   },
   "dependencies": {
     "@mastra/auth-better-auth": "^1.1.13",
-    "@mastra/core": "latest",
-    "@mastra/factory": "latest",
+    "@mastra/core": "1.91.0",
+    "@mastra/factory": "0.35.1",
     "@mastra/libsql": "^1.35.1",
-    "@mastra/pg": "latest",
     "zod": "^4.5.0"
   },
   "devDependencies": {
-    "@types/node": "latest",
-    "mastra": "latest",
+    "@types/node": "26.6.12",
+    "mastra": "1.44.1",
     "typescript": "^6.0.3"
   }
 }

@@ -1,38 +1,43 @@
 # Mastra Factory (self-hosted)
 
-Mastra Factory is an open source environment for building software with coding agents. Connect your repository to turn issues into plans, implementations, and reviewed pull requests.
+Mastra Factory is an open source environment for building software with coding agents. It turns issues into plans, implementations, and reviewed pull requests.
 
-This template runs the Factory Server entirely on infrastructure you operate, with no Mastra platform services. Keep it separate from the repository you want agents to change.
+This folder runs it for one person, on one Mac, with one local account. It started as Mastra's self-hosted template. Keep it separate from the repositories you want agents to change.
 
-Read the [documentation](https://factory.mastra.ai/) or [watch the Mastra Factory overview](https://youtu.be/iMA-Xkhj7fU).
+Read Mastra's [documentation](https://factory.mastra.ai/) or [watch the overview](https://youtu.be/iMA-Xkhj7fU). They describe the general product. Where they differ from this file, this file is right for this folder.
 
 ## What it uses
 
-`src/mastra/index.ts` wires each service explicitly:
+`src/mastra/index.ts` puts the parts together:
 
-| Service     | Provider                                   | Configured by                       |
-| ----------- | ------------------------------------------ | ----------------------------------- |
-| Storage     | PostgreSQL with pgvector                   | `DATABASE_URL`                      |
-| Auth        | [WorkOS](https://workos.com)               | `WORKOS_*`                          |
-| Source code | Your own GitHub App (here: only to read issues and pull requests, see `src/mastra/github-app.ts`) | `GITHUB_APP_*` |
-| Sandboxes   | Local — agent commands run on this machine | —                                   |
-| Secrets     | AES encryption of stored credentials       | `FACTORY_CREDENTIAL_ENCRYPTION_KEY` |
+| Part | What it is here | Where its settings are |
+| --- | --- | --- |
+| Storage | One database file (LibSQL) | `.data/factory.db` |
+| Sign-in | Email and password (better-auth), one account | `.data/secrets` |
+| Saved credentials | Encrypted with a key that `start.sh` makes once | `.data/secrets` |
+| Models | This Mac's own `claude` command, offered on port 4113. See `src/mastra/claude-code.ts` | Its own login |
+| Agent commands | A locked macOS sandbox, one folder for each session. See `src/mastra/locked-sandbox.ts` | `.data/sandboxes`, `.data/locks` |
+| Projects | Folders on this Mac | `factories` and `folders` in `src/mastra/index.ts` |
+| Pull requests | Your own `gh` command. New ones are drafts, and only after you allow each one | The login of `gh` |
+| GitHub issues | Optional. Your own GitHub App, which can only read. See `src/mastra/github-app.ts` | `.data/github` |
+| Linear issues | Optional. Your own Linear app, which can only read. See `src/mastra/linear.ts` | `.data/linear` |
 
-To change a service, replace its instance in `src/mastra/index.ts`. See [Configure your Factory](#configure-your-factory).
+The server listens on this Mac only (127.0.0.1).
 
 > [!WARNING]
-> Local sandboxes run agent commands as the server's user, with access to its files and network. Use them only on a machine dedicated to this Factory. For shared or multi-tenant hosts, replace `LocalFactorySandbox` with an isolated provider such as `E2BFactorySandbox`.
+> The lock does not cover the models whose names end in `-my-mac`. With those, Claude Code works in your real project folders, with your own settings and tools. `hooks/gate.mjs` sends each of its tool calls to the server first, and the server asks you about risky ones. That is a safety check, not a lock.
 
 ## On this Mac
 
-The factory and its iPhone link start when you log in, and again after a crash. They are two login items:
+The factory and its iPhone link start when you log in, and again after a crash. The server is also restarted when it has answered before and then gives no answer nine times in a row, about 90 seconds. They are two login items:
 
 - `local.mastra-factory.server`: the factory, on port 4111.
 - `local.mastra-factory.phone`: the iPhone link, on port 4115.
 
 | To do this | Use this |
 | --- | --- |
-| See the logs | `.data/logs/server.log` and `.data/logs/phone.log` |
+| See the logs | `.data/logs/server.log` and `.data/logs/phone.log`. A log over 10 MB moves to a file that ends in `.1`, and the newest three of those stay |
+| See whether a restart is safe | `./idle.sh` |
 | Stop both, and stop starting them at login | `login/uninstall.sh` |
 | Start both, now and at each login | `login/install.sh` |
 | Connect GitHub issues, once and read-only | `node connect-github.mjs`, then restart the factory |
@@ -40,93 +45,149 @@ The factory and its iPhone link start when you log in, and again after a crash. 
 | Ask about everything again, at once | `./always.sh off` |
 | See whether approved work is merged for you, and the last merges | `./merge.sh` |
 | Turn that on, off, or only try it, at once | `./merge.sh on`, `./merge.sh off`, `./merge.sh try` |
+| Back up the database and settings, while the factory is stopped | `./backup.sh` keeps the newest 5 in `.data/backups` |
+| See what old chats left behind | `./cleanup.sh` |
+| Remove it | `./cleanup.sh go`. Stop the factory first to include chats that were not used for 14 days |
+| Build the server for built mode | `./build.sh`, then restart the factory |
 
 When a card's builder has opened a pull request, the card goes to **Review**. A review that asks for changes sends it back to **Building** with the findings. A good review leaves it in Review as approved, for you to merge. Reviews are kept on the card and in `.data/reviews`, never on GitHub. After three reviews that ask for changes, the card waits in Review until you move it. When a card with an open pull request did not go to Review, the server tries again every two minutes. The board does not let you drag it there. See `src/mastra/review.ts`.
 
-With `./merge.sh on`, the server marks an approved pull request ready and squash merges it into the main branch, at most one every two minutes. It does so only for the exact commit that was reviewed, when every check is green, there are no conflicts, nobody asked for changes on GitHub, and the main branch did not change the same files since. These always wait for you: database migrations, anything about CI, deployment, containers, infrastructure or secrets, and the agents' own rules. The label `hold` stops a merge too. `.data/logs/merges.log` says what was merged and why something waits. See `src/mastra/merge.ts`.
+With `./merge.sh on`, the server marks an approved pull request ready and squash merges it into the main branch, at most one every two minutes. It does so only for the exact commit that was reviewed, when every check is green, there are no conflicts, nobody asked for changes on GitHub, and the main branch did not change the same files since. A second reviewer, Codex, has to agree on the same commit. These always wait for you: database migrations, anything about CI, deployment, containers, infrastructure or secrets, and the agents' own rules. The label `hold` stops a merge too. `.data/logs/merges.log` says what was merged and why something waits. See `src/mastra/merge.ts`.
 
-**Do not edit files in `src` while the factory runs.** Each change restarts the server at once. That stops the agents that are working and drops the questions that are waiting. To install a change:
+The second review runs unless `./merge.sh` says off, also in a trial. When a reviewer here approves, Codex first reads the same commit in a throw-away copy that it cannot change. Problems it finds go to the reviewer, who checks them and sends the real ones back to **Building**. When the reviewer approves all the same, or Codex does not work, the merge waits for you. The changed code goes to OpenAI and counts toward your Codex limits. The answers are in `.data/second-reviews`. See `src/mastra/second.ts` and `src/mastra/codex.ts`.
+
+**Questions have a time limit.** When you do not answer an Allow or Deny question within 55 minutes, the action is refused and the question closes. The agent stops and says in the chat what waits for you. Send a message there to go on: you are then asked again.
+
+**A chat stays at work until the work in its background ends too.** With the `-my-mac` models an agent can start other agents or long commands and end its answer before they are done. The chat then goes on by itself, and can still ask you something. Press Stop to end it earlier.
+
+**New sessions start from the newest commits on GitHub.** The server downloads them with your `gh` login, at most every five minutes per project, into its own copy. Your project folders are not touched. Without a connection, a session starts from the last known commits, and `.data/logs/server.log` has a line that starts with `[mirror]`.
+
+**Do not edit files in `src` while the factory runs in watch mode, which is the default.** Each change restarts the server at once. That stops the agents that are working and drops the questions that are waiting. Switching this folder to another branch or commit changes `src` too. To install a change:
 
 1. Make and test it in a copy of this folder.
-2. Wait until no agent works and no question waits.
+2. Run `./idle.sh` until it says "A restart loses nothing." It lists the agents that work and the questions that wait, and ends with 0 only when there are none. When it says that its list is not complete, look at the board too.
 3. Run `login/uninstall.sh`.
-4. Back up `.data/factory.db` and the files that you replace, then copy the new files.
-5. Run `login/install.sh`.
+4. Run `./backup.sh`. Keep a copy of the files that you replace, then copy the new files.
+5. In built mode, run `./build.sh`.
+6. Run `login/install.sh`, or `MODE=built login/install.sh` for built mode.
 
-## Start the Factory Server
+In built mode a change does nothing until you run `./build.sh` and restart. `hooks/gate.mjs` and `phone.mjs` are not part of a build. A change in `hooks/gate.mjs` counts at once in both modes. To go back to an older build, write its folder name from `dist` into `dist/current` and restart.
 
-1. Install dependencies with `npm install` (`npm create factory` already did this).
-1. Copy `.env.example` to `.env` (`npm create factory` already did this).
-1. Generate a credential encryption key and save it as `FACTORY_CREDENTIAL_ENCRYPTION_KEY`. Preserve it across restarts and deployments, and keep a protected backup.
+## Set it up on a new Mac
 
-   ```bash
-   openssl rand -base64 32
-   ```
+You need Node 24 from Homebrew (`login/install.sh` looks for it in `/opt/homebrew/opt/node@24`), pnpm, Git, `gh` with your login, and `claude` in `~/.local/bin` with your login.
 
-1. Start the local PostgreSQL service and set `DATABASE_URL=postgres://factory:factory@localhost:54330/factory`:
+1. Run `pnpm install`.
+2. Name your projects in `factories` and `folders` in `src/mastra/index.ts`.
+3. Run `./start.sh` and open <http://localhost:4111>. Create your account.
+4. Stop the server with Ctrl-C at once. A start without any account opens sign-up, and it stays open until the next start.
+5. Create `.data/phone.json`. See [The iPhone link](#the-iphone-link). `login/install.sh` does not start without it.
+6. Run `login/install.sh`.
 
-   ```bash
-   npm run db:up
-   ```
+`./start.sh` also takes a data folder, a port and a mode: `./start.sh <data folder> <port> <dev or built>`. For a second factory beside the first, set `CLAUDE_PORT` too. It does not start on a database that another factory has open.
 
-1. Create a [WorkOS](https://dashboard.workos.com) application. Set `WORKOS_API_KEY`, `WORKOS_CLIENT_ID`, and a 32+ character `WORKOS_COOKIE_PASSWORD`. Add `http://localhost:4111/auth/callback` as a redirect URI.
-1. [Create a GitHub App](https://factory.mastra.ai/configure/github) and fill in the `GITHUB_APP_*` variables.
-1. Install Git and your repository's build tools on this machine, then start the server:
+## The iPhone link
 
-   ```bash
-   npm run dev
-   ```
+`phone.mjs` lets your own Tailscale devices reach the factory. It listens on `127.0.0.1:4115` and passes requests on to port 4111. `tailscale serve` must stand in front of it: it takes the https requests from your devices, adds the visitor's Tailscale login, and sends them to port 4115. Set that up in Tailscale yourself. Nothing in this folder does it.
 
-Open the local URL printed by the server and sign in. The onboarding wizard asks you to select the repository agents should change and connect a model provider.
+The link refuses every other login, every other address, and requests made by another website. The factory then still asks for your password.
 
-## Run your first issue
+`.data/phone.json` holds the two values that it checks. Write it by hand, and run `chmod 600 .data/phone.json`:
 
-1. Open **Settings → Work Intake → GitHub issues**. Enable **Sync GitHub issues** and select your repository.
-1. Create a small GitHub issue, such as adding contribution guidance to the repository's README.
-1. Find the issue in **Work → Intake**, select **Investigate**, and open its session to follow the agent's work.
-
-Continue with the [issue-to-pull-request walkthrough](https://factory.mastra.ai/#create-your-first-pull-request).
-
-## Configure your Factory
-
-| Configuration                                              | What you can change                                                       |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------- |
-| [Models](https://factory.mastra.ai/configure/models)       | Provider access, personal or organization credentials, and default model. |
-| [GitHub](https://factory.mastra.ai/configure/github)       | Repository access and personal issue intake.                              |
-| [Linear](https://factory.mastra.ai/configure/linear)       | Add a `LinearIntegration` to `integrations`.                              |
-| [Jira](https://factory.mastra.ai/configure/jira)           | Add a `JiraIntegration` to `integrations`.                                |
-| [Slack](https://factory.mastra.ai/configure/slack)         | Add a `SlackIntegration` to `integrations`.                               |
-| [Auth](https://factory.mastra.ai/configure/auth)           | Replace `MastraAuthWorkos` with another auth provider.                    |
-| [Storage](https://factory.mastra.ai/configure/storage)     | Replace `PgFactoryStorage` with another Factory storage adapter.          |
-| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | Replace `LocalFactorySandbox`, for example with `E2BFactorySandbox`.      |
-
-## Deploy
-
-Run Factory as a persistent Node.js service on a virtual machine or in a container. Set `MASTRACODE_PUBLIC_URL` to the public HTTPS origin, update your WorkOS and GitHub App callback URLs to match, and supply the `.env` values through the deployment environment. Then build and start the server:
-
-```bash
-npm run build
-npm run start
+```json
+{ "login": "<your Tailscale login>", "origin": "https://<this Mac's Tailscale name>" }
 ```
 
-See [self-hosting](https://factory.mastra.ai/deployment#self-host) for runtime requirements.
+- `login` must be exactly the login that Tailscale sends for you.
+- `origin` is the address you open on the iPhone. It starts with `https://` and has no slash at the end.
+
+The link reads this file when it starts.
+
+## Connect GitHub and Linear issues
+
+Both are optional and only read.
+
+**GitHub:** run `node connect-github.mjs`. It opens a page on this Mac, and you press the button on GitHub yourself. The keys go to `.data/github`. If that file exists already, nothing changes.
+
+**Linear:** make an OAuth app in Linear with the callback address `http://localhost:4111/auth/linear/callback`. Then run `./connect-linear.sh <client id>`. It asks for the client secret in a private window and saves both in `.data/linear`.
+
+Restart the factory after either one. Then choose what comes in under **Settings**, **Work Intake**. New issues of the Linear projects that `factories` in `src/mastra/index.ts` names are connected to their factory by themselves, once Linear is connected.
+
+## What is in `.data`
+
+This folder is private. It is not in Git. Losing `secrets` makes the saved credentials unreadable, so back it up together with `factory.db`.
+
+| Name | What it holds |
+| --- | --- |
+| `factory.db`, with `-wal` and `-shm` | Everything the factory saves: account, cards, chats. Do not open it with `sqlite3` while the factory runs. Copy `factory.db` and `factory.db-wal` first, and read the copy |
+| `secrets` | The three keys that `start.sh` makes at the first start |
+| `github`, `linear` | The keys of the two issue connections |
+| `phone.json` | Who may use the iPhone link, and at which address |
+| `merge.json` | Whether approved work is merged for you. Use `./merge.sh` |
+| `always.json` | What you chose to always allow. Each line is signed, so use `./always.sh` and do not edit it |
+| `factories.json` | Which factory belongs to which project, and whether its Linear project was connected. The server writes it. It is how you can rename a factory without getting a second one |
+| `reviews` | The reviews of pull requests |
+| `second-reviews` | What Codex said about them |
+| `logs` | `server.log`, `phone.log` and `merges.log` |
+| `backups` | What `./backup.sh` saved. It holds your keys too |
+| `home` | The home folder of the server, so that it does not find your own logins |
+| `claude` | Working files of the `claude` runs. Emptied at each start |
+| `sandboxes`, `locks` | The folder and the lock of each session |
+| `mirrors` | Git copies of your projects that sessions read |
+| `outbox` | What sessions pushed. It is still only on this Mac |
+| `publish` | The server's own copy of the commits that it was asked to publish |
+
+## Environment files
+
+You need no `.env` file. `start.sh` starts the server with an empty environment (`env -i`) and gives it only its own settings and the keys in `.data`. So keys in your shell do not reach it.
+
+`npm run dev`, which `start.sh` uses in the same form in watch mode, does read `.env`, `.env.local` and `.env.development` in this folder if they exist. A value there counts only when `start.sh` does not set the same name. Keep keys out of them. See `.env.example`.
+
+## Change a part
+
+These pages describe the general product. The names in `src/mastra/index.ts` are the ones to replace.
+
+| Page | Here |
+| --- | --- |
+| [Models](https://factory.mastra.ai/configure/models) | `ClaudeCode` adds this Mac's `claude`. |
+| [GitHub](https://factory.mastra.ai/configure/github) | `ReadOnlyGithub`, in `integrations`. |
+| [Linear](https://factory.mastra.ai/configure/linear) | `ReadOnlyLinear`, in `integrations`. |
+| [Auth](https://factory.mastra.ai/configure/auth) | `MastraAuthBetterAuth`. |
+| [Storage](https://factory.mastra.ai/configure/storage) | `LibSQLFactoryStorage`. |
+| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | `LockedSandbox`. |
+
+## Checks
+
+Run these in a copy of this folder before you install a change:
+
+| Command | What it does |
+| --- | --- |
+| `npm run check` | Checks the types. |
+| `npm run checks` | Builds every `src/*-check.ts` into `checks/`, then runs all that need nothing else. |
+| `npm run checks -- risk` | Builds, then runs one by its name. |
+| `npm run checks -- list` | Shows the names, and what some of them need. |
+| `npm run checks:build` | Builds only. |
+
+The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it.
+
+The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
 
 ## Scripts
 
-| Script                              | What it does                                         |
-| ----------------------------------- | ---------------------------------------------------- |
-| `npm run dev`                       | Start the local Factory Server with its UI and API.  |
-| `npm run build`                     | Build the server and Factory UI in `.mastra/output`. |
-| `npm run start`                     | Run the production build.                            |
-| `npm run db:up` / `npm run db:down` | Start or stop the local PostgreSQL service.          |
+| Script | What it does |
+| --- | --- |
+| `npm run dev` | Starts Mastra's development server, which restarts at each change in `src`. By itself it stops with "FACTORY_DATA is missing", because the settings come from `start.sh`. Use `./start.sh`. |
+| `npm run build` | Builds the server and its page into `.mastra/output`. A factory in watch mode uses that folder too, so do not run it here. `./build.sh` builds in a folder of its own in `dist`. |
+| `npm run start` | Starts what `npm run build` made. It needs the same settings as `npm run dev`, and `start.sh` does not use it, also not in built mode. |
 
 ## Troubleshooting
 
-- **Runtime:** Use a Node.js version that matches `engines.node` in this project's `package.json`.
-- **Port changes:** Set `PORT` and update `MASTRACODE_PUBLIC_URL` to match. Update your WorkOS and GitHub App callback URLs.
-- **Missing issues:** Check repository access and your **Work Intake** selections. See [intake troubleshooting](https://factory.mastra.ai/troubleshooting#intake-is-empty).
-
-See [Troubleshooting](https://factory.mastra.ai/troubleshooting) or [Environment variables](https://factory.mastra.ai/reference/configuration).
+- **The log says that a setting is missing:** start the factory with `./start.sh` or `login/install.sh`, not with `npm run dev`.
+- **The iPhone shows "Not allowed.":** the login or the address is not the one in `.data/phone.json`.
+- **The iPhone shows "The factory is not running on your Mac.":** see `.data/logs/server.log`.
+- **You cannot create an account:** there is one already, or the accounts could not be counted. The log says so in the second case.
+- **`login/install.sh` says that a factory already runs:** another program uses port 4111, 4113 or 4115. Run `login/uninstall.sh` first.
+- **An issue does not come in:** check **Settings**, **Work Intake**. See also [Mastra's page](https://factory.mastra.ai/troubleshooting#intake-is-empty).
 
 ## License
 

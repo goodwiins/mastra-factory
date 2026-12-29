@@ -1,9 +1,11 @@
 /** Real claude with the owner's settings, in a made-up project. */
 import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { ClaudeCode } from './mastra/claude-code.js';
-const S = '/private/tmp/claude-501/s/377618959130/scratchpad/';
+// The temporary folder, by its real path: on a Mac the usual name is a link, and some checks compare paths.
+const S = realpathSync(tmpdir()) + '/';
 const data = mkdtempSync(S + 'claude-data-'), path = mkdtempSync(S + 'made-up-project-');
 execFileSync('git', ['init', '-q', path]);
 mkdirSync(path + '/.claude');

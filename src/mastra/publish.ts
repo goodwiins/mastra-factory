@@ -18,7 +18,7 @@ import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-import { outboxOf } from './locked-sandbox.js';
+import { AUTHOR, outboxOf } from './locked-sandbox.js';
 import { KEYS } from './outgoing.js';
 import { secretFile, visible } from './risk.js';
 
@@ -228,12 +228,15 @@ export class Publisher {
     }
     const range = `${fork}..${commit}`;
     const log = (...more: string[]) => text(['log', '-z', '--remerge-diff', '--format=', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', ...more, range]);
-    const [count, stats, notes, paths] = await Promise.all([
+    const [count, stats, notes, paths, people] = await Promise.all([
       text(['rev-list', '--count', range]),
       text(['diff', '--numstat', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', fork, commit]),
       text(['log', '-z', '--format=%B', range]),
       log('--name-only'),
+      text(['log', '-z', '--format=%ae%x00%ce', range]),
     ]);
+    // Commits from before the sessions got their own author can carry the owner's private address.
+    const emails = [...new Set(people.split('\0'))].filter(email => email && email !== AUTHOR['user.email']);
     const commits = Number(count);
     const rows = stats.split('\0').filter(Boolean);
     const files = rows.map(row => row.split('\t')).map(([added, removed, file]) => ({ added: Number(added) || 0, removed: Number(removed) || 0, file: file ?? '' }));
@@ -241,7 +244,7 @@ export class Publisher {
     const messages = notes.split('\0').map(message => message.trim()).filter(Boolean);
     const added = (await log('-p', '--text')).split(/[\0\n]/).filter(line => line.startsWith('+')).join('\n');
     const secret = paths.split('\0').find(file => secretFile(file)) ?? ([added, messages.join('\n'), title, body].some(part => KEYS.test(part)) ? 'text' : undefined);
-    return { github, branch, base, commit, title, body, commits, files, messages, secret };
+    return { github, branch, base, commit, title, body, commits, files, messages, secret, emails };
   }
 
   /** `gh` as the owner. It keeps its login to itself. */
@@ -263,14 +266,18 @@ export class Publisher {
     const removed = facts.files.reduce((sum, { removed }) => sum + removed, 0);
     const names = facts.files.slice(0, 30).map(({ file, added, removed }) => `“${visible(file).replace(/\n/g, ' ⏎ ').slice(0, 160)}” (+${added} −${removed})`);
     if (facts.files.length > 30) names.push(`and ${facts.files.length - 30} more files`);
+    const emails = facts.emails.slice(0, 3).map(email => `“${visible(email).replace(/\n/g, ' ⏎ ').replace(/[➜“”]/g, "'").slice(0, 100)}”`);
+    if (facts.emails.length > 3) emails.push(`and ${facts.emails.length - 3} more`);
     // The page drops line breaks, so each fact is a sentence, and the agent's own words come last.
     return [
       `Publish to GitHub and open a draft pull request?`,
       `Repository: ${facts.github}, ${open ? 'PUBLIC: anyone on the internet can read it' : String(visibility).toLowerCase()}.`,
       `Branch: ${facts.branch}, into ${facts.base}.`,
       facts.secret === 'text' ? 'LOOK FIRST: something in it looks like a KEY or PASSWORD.' : facts.secret ? `LOOK FIRST: “${visible(facts.secret).replace(/\n/g, ' ⏎ ').replace(/[➜“”]/g, "'").slice(0, 160)}” is a kind of file that can hold keys.` : '',
+      emails.length ? `LOOK FIRST: the commits show an email address that is not Mastra Code's, to everyone who can read the repository: ${emails.join(', ')}.` : '',
       `Commit: ${facts.commit.slice(0, 12)} (${facts.commits} ${facts.commits === 1 ? 'commit' : 'commits'}).`,
       `Changes: ${facts.files.length} ${facts.files.length === 1 ? 'file' : 'files'}, +${added} −${removed} lines.`,
+      `If this branch already has an open pull request, that one gets the commit, the title${facts.body ? ' and the description' : ''} instead.`,
       `Allow covers this commit only. No answer publishes nothing.`,
       `Files: ${names.join(', ')}.`,
       `The agent wrote the rest. Title ➜ ${plain(facts.title, 300)}`,
@@ -366,10 +373,33 @@ export class Publisher {
     ]);
     // Checked here too, so that another pull request is never taken for this one.
     const existing = open.find(({ head, base }) => head.ref === input.branch && base.ref === input.base);
-    if (existing) return existing;
+    if (existing) {
+      // For some seconds after a push, GitHub can still show the old commit on the pull request. Mastra would take that
+      // for a wrong commit and try to close it. The branch itself is right at once, so that is what counts.
+      const now = (await this.#git(answer.name, ['ls-remote', remote, `refs/heads/${input.branch}`], login)).toString().split('\t')[0]?.trim();
+      if (now !== commit) return existing;
+      const shown = await this.#describe(input.github, existing, answer);
+      return { ...shown, head: { ...shown.head, sha: commit } };
+    }
     return this.#github([
       'api', '--method', 'POST', `repos/${input.github}/pulls`,
       '-f', `title=${input.title}`, '-f', `head=${input.branch}`, '-f', `base=${input.base}`, '-f', `body=${answer.body}`, '-F', 'draft=true',
     ]);
+  }
+
+  /** Gives an open pull request the title and description the owner allowed. Without a description, the old one stays. */
+  async #describe(github: string, existing: any, { title, body }: Asked) {
+    if (existing.title === title && (!body || existing.body === body)) return existing;
+    try {
+      return await this.#github([
+        'api', '--method', 'PATCH', `repos/${github}/pulls/${Number(existing.number)}`,
+        '-f', `title=${title}`, ...(body ? ['-f', `body=${body}`] : []),
+      ]);
+    } catch (error) {
+      // The commit is on GitHub already, and an error here would keep Mastra from noting the pull request on the card.
+      // The answer still has the old text, so the agent can see that it did not change.
+      console.warn(`[publish] The title and description of pull request ${existing.number} could not be updated. ${error instanceof Error ? error.message.split('\n')[0] : error}`);
+      return existing;
+    }
   }
 }

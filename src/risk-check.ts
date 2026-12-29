@@ -1,9 +1,10 @@
 /** The table of commands and tool calls: which ask the owner, and which run. No `claude` is started. */
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
-import { userInfo } from 'node:os';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
 import { autoRisk, blockedReason, question, risk, visible } from './mastra/risk.js';
 
-const S = '/private/tmp/claude-501/s/377618959130/scratchpad/';
+// The temporary folder, by its real path: on a Mac the usual name is a link, and some checks compare paths.
+const S = realpathSync(tmpdir()) + '/';
 const path = mkdtempSync(S + 'made-up-project-'), data = mkdtempSync(S + 'claude-data-'), source = mkdtempSync(S + 'made-up-factory-');
 mkdirSync(path + '/src');
 writeFileSync(path + '/note.txt', 'x');

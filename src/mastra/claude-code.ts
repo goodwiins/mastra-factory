@@ -30,6 +30,7 @@ import { createInterface } from 'node:readline';
 import type { FactoryStorage } from '@mastra/core/storage';
 import type { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 
+import type { ChatLine } from './chats.js';
 import { outgoing, type Options as Sending, type Outgoing } from './outgoing.js';
 import { autoRisk, blockedReason, question, risk } from './risk.js';
 
@@ -62,7 +63,7 @@ const WRITE_PLAN = {
 };
 const REAL_FOLDER = (path: string) => `# Where you work
 
-You run on the owner's Mac, in their real project folder ${path}, with Claude Code's own tools, settings, hooks and permission rules. Text below was written for an agent with a separate copy of the project under a "sandboxes" folder and tools such as execute_command and view. Ignore that copy: use your own tools in ${path}. Other people and agents may be working in this folder, so keep changes you did not make. The mcp__mastra tools are for the factory board, plans, Linear and questions to the owner. Auto mode reviews what you do, so go on without asking for permission. The owner is asked to allow each git push and gh pr create --draft, which is how you publish, and anything auto mode blocks. Run those as commands of their own. Never merge. To propose a plan, use mcp__mastra__write_plan and then mcp__mastra__submit_plan with the same path.
+You run on the owner's Mac, in their real project folder ${path}, with Claude Code's own tools, settings, hooks and permission rules. Text below was written for an agent with a separate copy of the project under a "sandboxes" folder and tools such as execute_command and view. Ignore that copy: use your own tools in ${path}. Other people and agents may be working in this folder, so keep changes you did not make. The mcp__mastra tools are for the factory board, plans, Linear and questions to the owner. Auto mode reviews what you do, so go on without asking for permission. The owner is asked to allow each git push and gh pr create --draft, which is how you publish, and anything auto mode blocks. Run those as commands of their own. Never merge. What this folder knows of GitHub can be days old, so run git fetch origin before you start a new branch from origin. To propose a plan, use mcp__mastra__write_plan and then mcp__mastra__submit_plan with the same path.
 
 When your phase is Building and your pull request is open, report the outcome review: this server attaches the pull request to the card then, so do not wait for it to be listed under Sources. If your phase is Review, end it with mcp__mastra__source_control_review_change_request: approve or request-changes, with every finding in its body. That verdict stays on this Mac and moves the card. The owner wants nothing from a review on GitHub, so skip the comments, labels, thread replies and follow-up pull requests that the text below asks for. This folder may be on another branch, so read the pull request with git diff and git show, and do not switch the branch here. If a review sent the card back to you, its findings are in the card, and mcp__mastra__source_control_list_change_request_reviews has them too. Fix them on the same branch and push it: the open pull request gets the new commits.
 
@@ -87,6 +88,9 @@ const ROUTINES = {
   draft: (repository: string) => `From now on, open draft pull requests from factory/… branches of this project on ${repository} without asking, unless something looks like a key or password. The rest is still asked.`,
 };
 const DENIED = 'The owner did not allow this action.';
+/** What a question says once its time is over. The chat shows it as the answer, so it must never read like an Allow. */
+export const CLOSED = 'Nobody answered in time, so the factory closed this question. The action was not run.';
+const TOO_LATE = 'Your answer came after the time limit, so it was not used and the action was not run. Send a message if you still want it: you are then asked again.';
 /** How long an Allow for a call that auto mode blocked can wait for Claude Code to make that call again. */
 const RETRY = 5 * 60_000;
 /** What Mastra's `ask_user` returns for a chosen label, alone or inside its result object. */
@@ -121,8 +125,8 @@ type Request = {
   reasoning_effort?: string;
   tools?: { function: { name: string; description?: string; parameters?: object } }[];
 };
-/** A call marked `alone` is a question of the Allow or Deny check. It goes to Mastra by itself. */
-type Call = { id: string; name: string; args: unknown; sent: boolean; alone: boolean; answer: (text: string) => void };
+/** A call marked `alone` is a question of the Allow or Deny check. It goes to Mastra by itself. With `late`, its time is over. */
+type Call = { id: string; name: string; args: unknown; sent: boolean; alone: boolean; late?: boolean; answer: (text: string) => void };
 type Usage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 
 const text = ({ content }: Message) =>
@@ -252,10 +256,18 @@ class Run {
   open = false;
   /** Messages that Claude Code has not taken up yet. */
   readonly #unread = new Set<string>();
+  readonly since = Date.now();
+  /** The id of the chat's session, when Mastra sent one. */
+  session?: string;
+  #finished = false;
+  /** Claude Code has ended, but what it said last has not reached the chat yet. */
+  #over = false;
 
   constructor(
     readonly tools: Request['tools'] = [],
-    readonly closed: () => void,
+    /** Called when Claude Code has ended. With `kept`, the run itself stays, for the answer to its late question. */
+    readonly closed: (kept?: boolean) => void,
+    readonly wait = WAIT,
   ) {}
 
   /** Gives a message of the owner to a run that is at work. Claude Code reads it after the tool call it is in. */
@@ -270,12 +282,16 @@ class Run {
     this.#child = child;
     this.open = open;
     let errors = '';
-    let finished = false;
     child.stderr!.on('data', data => (errors = (errors + data).slice(-2000)));
     child.stdin!.on('error', () => {});
     if (open) this.say(input);
     else child.stdin!.end(input);
-    // Set when Claude Code ended a turn with a message of the owner still unread. It answers that one next.
+    // Agents and commands that Claude Code started and does not wait for. It takes another turn when one of them ends.
+    let background: string[] = [];
+    // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
+    let worked = false;
+    // Set when Claude Code ended a turn that may not be its last: a message of the owner is still unread, and it answers that
+    // one next, or there was work in the background. A question that comes from there can only be asked in an open turn.
     let last: (() => void) | undefined;
     createInterface({ input: child.stdout! }).on('line', line => {
       let event;
@@ -286,6 +302,10 @@ class Run {
       }
       if (event.session_id) this.conversation = event.session_id;
       if (event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
+      // Each such event has the whole list. What is `ambient` is not part of the work.
+      if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
+        background = event.tasks.filter((task: { ambient?: boolean }) => !task.ambient).map((task: { description?: string }) => String(task.description ?? '').split('\n')[0]!.slice(0, 160));
+      if (background.length) worked = true;
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -306,14 +326,14 @@ class Run {
           if (part.type !== 'tool_result' || this.checked.has(part.tool_use_id)) continue;
           // Claude Code refuses a call with wrong input or an unknown tool before the gate runs.
           if (part.is_error && /^<tool_use_error>/.test(typeof part.content === 'string' ? part.content : (part.content?.[0]?.text ?? ''))) continue;
-          finished = true;
+          this.#finished = true;
           this.#tell(reply => reply.fail('Claude Code used a tool that the Allow or Deny check never saw. The run was stopped.'));
           return this.stop();
         }
       }
       if (event.type !== 'result') return;
       const end = () => {
-        finished = true;
+        this.#finished = true;
         if (!event.is_error) this.ended?.();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
@@ -327,15 +347,35 @@ class Run {
       // Without more to read, `claude` ends by itself, after it answered what it has already been given.
       if (this.open) child.stdin!.end();
       this.open = false;
-      last = this.#unread.size && !event.is_error ? end : undefined;
+      last = (this.#unread.size || worked) && !event.is_error ? end : undefined;
       if (!last) end();
+      else if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
-    child.on('close', code => {
-      if (!finished && last) last();
-      if (!finished) this.#tell(reply => reply.fail(`Claude Code stopped (${code}). ${errors.trim()}`));
-      this.stop();
+    child.on('close', (code, signal) => {
+      // A successful intermediate turn says nothing about a later background crash.
+      if (!this.#finished && code === 0 && last) last();
+      if (!this.#finished) this.#tell(reply => reply.fail(`Claude Code stopped (${signal ?? code}). ${errors.trim()}`));
+      if (!this.calls.some(({ late }) => late)) return this.stop();
+      // Its last words wait for Mastra's next request, which brings the end of the late question.
+      this.#over = true;
+      clearInterval(this.#beat);
+      // That request may never come, for example because the chat was deleted.
+      clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => this.#expire(), this.wait);
+      this.closed(true);
     });
+  }
+
+  /** The longest wait for Mastra is over. Words that a late question holds back are kept once more as long, for its answer. */
+  #expire() {
+    if (this.#over || !this.calls.some(({ late }) => late)) return this.stop();
+    this.#finished = true;
+    this.#tell(reply => {
+      reply.write('content', '\n\nClaude Code was stopped here, because the question above stayed open for too long.');
+      reply.finish([]);
+    });
+    this.#child?.kill();
   }
 
   #tell(what: (reply: Reply) => void) {
@@ -351,12 +391,13 @@ class Run {
       if (!reply.done) this.stop();
     });
     for (const what of this.#held.splice(0)) this.#tell(what);
+    if (this.#over) return this.stop();
     this.#pass();
   }
 
   /** `claude` called a tool. Calls made together go to Mastra together. */
   call(name: string, args: unknown, answer: Call['answer'], alone = false) {
-    const call = { id: `call_${randomUUID()}`, name, args, sent: false, alone, answer };
+    const call: Call = { id: `call_${randomUUID()}`, name, args, sent: false, alone, answer };
     this.calls.push(call);
     // One timer per burst. A leftover timer from an earlier burst could split the next one.
     if (alone) this.#pass();
@@ -393,7 +434,7 @@ class Run {
     this.#reply.finish(fresh);
     // Mastra's message ends here, and what Claude Code says next is a new one. Resuming compares with the last one only.
     this.said = '';
-    this.#timer = setTimeout(() => this.stop(), WAIT);
+    this.#timer = setTimeout(() => this.#expire(), this.wait);
   }
 
   stop() {
@@ -406,6 +447,11 @@ class Run {
   }
 }
 
+type Chats = { close: (session: string, call: string, words: string) => Promise<boolean | 'gone'>; status: () => Promise<ChatLine[]> };
+
+/** The session's id, which starts the id of each of its chats. */
+const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
+
 export class ClaudeCode {
   readonly #folder: string;
   readonly #key: string;
@@ -417,13 +463,18 @@ export class ClaudeCode {
   /** Per chat: the Claude Code conversation to go on with, and how its last answer ended. */
   readonly #conversations = new Map<string, { id: string; tail: string }>();
   readonly #data: string;
-  /** The gate script, the `claude` it is for and how long it waits for the owner. Tests give their own. */
-  readonly #gate: { script?: string; claude?: string; wait: number; settings?: object; mode: string; sending?: Sending };
+  /** Mastra's side of the chats: closes a question whose time is over, and says who works and what waits. */
+  readonly #chats?: Chats;
+  /** Opens `/status` and nothing else. A new one at each start, in a file that idle.sh gives to curl. */
+  readonly #look = randomBytes(32).toString('hex');
+  /** The gate script, the `claude` it is for, how long it waits for the owner and how long a run does. Tests give their own. */
+  readonly #gate: { script?: string; claude?: string; wait: number; hold: number; settings?: object; mode: string; sending?: Sending };
 
-  constructor({ data, secret, port, projects, gate }: { data: string; secret: string; port: number; projects: (session: string) => Promise<{ name: string; path: string }[]>; gate?: { script?: string; claude?: string; wait?: number; settings?: object; mode?: string; sending?: Sending } }) {
+  constructor({ data, secret, port, projects, gate, chats }: { data: string; secret: string; port: number; projects: (session: string) => Promise<{ name: string; path: string }[]>; gate?: { script?: string; claude?: string; wait?: number; hold?: number; settings?: object; mode?: string; sending?: Sending }; chats?: Chats }) {
+    this.#chats = chats;
     this.#projects = projects;
     this.#data = data;
-    this.#gate = { script: gate?.script ?? gateScript(), claude: gate?.claude, wait: Math.min(gate?.wait ?? GATE_WAIT, GATE_WAIT), settings: gate?.settings, mode: gate?.mode ?? 'auto', sending: gate?.sending };
+    this.#gate = { script: gate?.script ?? gateScript(), claude: gate?.claude, wait: Math.min(gate?.wait ?? GATE_WAIT, GATE_WAIT), hold: Math.min(gate?.hold ?? WAIT, WAIT), settings: gate?.settings, mode: gate?.mode ?? 'auto', sending: gate?.sending };
     this.#folder = join(data, 'claude');
     this.#key = createHmac('sha256', secret).update('claude-code').digest('hex');
     this.#sign = text => createHmac('sha256', secret).update(`always:${text}`).digest('hex');
@@ -442,6 +493,7 @@ export class ClaudeCode {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject).listen(this.#port, '127.0.0.1', resolve);
     });
+    writeFileSync(join(this.#folder, 'status.curl'), `url = "http://127.0.0.1:${this.#port}/status"\nheader = "Authorization: Bearer ${this.#look}"\n`, { mode: 0o600 });
     process.once('exit', () => this.#runs.forEach(run => run.stop()));
   }
 
@@ -470,7 +522,7 @@ export class ClaudeCode {
     const given = Buffer.from(req.headers.authorization ?? '');
     // The gate script has a secret of its own for its one run. The model key does not open the gate.
     const gated = pathname.startsWith('/gate/') ? this.#runs.get(pathname.slice(6)) : undefined;
-    const wanted = Buffer.from(`Bearer ${pathname.startsWith('/gate/') ? (gated?.secret ?? randomUUID()) : this.#key}`);
+    const wanted = Buffer.from(`Bearer ${pathname.startsWith('/gate/') ? (gated?.secret ?? randomUUID()) : pathname === '/status' ? this.#look : this.#key}`);
     if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return send(res, 401);
     if (gated) {
       if (req.method !== 'POST') return send(res, 405);
@@ -478,6 +530,7 @@ export class ClaudeCode {
       for await (const part of req) parts.push(part);
       return this.#check(gated, JSON.parse(Buffer.concat(parts).toString()), res);
     }
+    if (pathname === '/status') return req.method === 'GET' ? this.#status(res) : send(res, 405);
     if (req.method === 'GET' && pathname === '/v1/models') {
       return send(res, 200, { object: 'list', data: MODELS.map(id => ({ id, object: 'model' })) });
     }
@@ -490,6 +543,19 @@ export class ClaudeCode {
     }
     const run = this.#runs.get(pathname.replace('/mcp/', ''));
     return run ? this.#tools(run, body, res) : send(res, 404);
+  }
+
+  /** Who works and what waits, one line each, for idle.sh. It changes nothing and names titles only. */
+  async #status(res: ServerResponse) {
+    const lines = (await this.#chats?.status()) ?? [];
+    const known = new Set(lines.map(({ session }) => session));
+    // Mastra also asks for small things outside a chat's own work, such as its name.
+    for (const { session, since } of this.#runs.values()) if (!session || !known.has(session)) lines.push({ kind: 'agent', since, title: 'Claude Code, for something that is not in the list of chats' });
+    const count = (kind: ChatLine['kind']) => lines.filter(line => line.kind === kind).length;
+    // Titles come from other people. Without control characters they stay on their line and cannot steer a terminal.
+    const rows = lines.map(({ kind, since, title }) => [kind, Math.floor(since / 1000), title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').slice(0, 160)].join('\t'));
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end(`${[['factory', count('agent'), count('question')].join('\t'), ...rows].join('\n')}\n`);
   }
 
   async #chat(request: Request, res: ServerResponse, thread: unknown) {
@@ -511,11 +577,14 @@ export class ClaudeCode {
       // Attaching sends the calls that waited, so note first which ones these results are for.
       const answered = calls.filter(({ sent }) => sent);
       waiting.calls = calls.filter(({ sent }) => !sent);
-      waiting.attach(new Reply(res, model, stream));
-      for (const call of answered) {
+      const reply = new Reply(res, model, stream);
+      const resultOf = (call: Call) => {
         const at = results.get(call.id);
-        call.answer(at === undefined ? 'No result.' : text(messages[at]));
-      }
+        return at === undefined ? undefined : text(messages[at]);
+      };
+      if (answered.some(call => call.late && !resultOf(call)?.includes(CLOSED))) reply.write('content', `${TOO_LATE}\n\n`);
+      waiting.attach(reply);
+      for (const call of answered) call.answer(resultOf(call) ?? 'No result.');
       // The answer goes first, so an Allow still counts for the action it was given for.
       if (both) waiting.say(after.map(text).join('\n\n'));
       return;
@@ -535,10 +604,11 @@ export class ClaudeCode {
     const files = mkdtempSync(join(this.#folder, 'run-'));
     const plans = ['write_file', 'submit_plan'].every(name => request.tools?.some(tool => tool.function.name === name));
     const tools = full ? [...request.tools!.filter(tool => !COPY_TOOLS.test(tool.function.name)), ...(plans ? [WRITE_PLAN] : [])] : request.tools;
-    const run: Run = new Run(tools, () => {
-      this.#runs.delete(run.id);
+    const run: Run = new Run(tools, kept => {
+      if (!kept) this.#runs.delete(run.id);
       rmSync(files, { recursive: true, force: true });
-    });
+    }, this.#gate.hold);
+    run.session = sessionOf(thread);
     this.#runs.set(run.id, run);
     const system = messages.filter(({ role }) => role === 'system' || role === 'developer').map(text).join('\n\n');
     const mcp = {
@@ -598,6 +668,8 @@ export class ClaudeCode {
             LANG: 'en_US.UTF-8',
             PATH: `${home}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
             MCP_TOOL_TIMEOUT: String(WAIT),
+            // Claude Code stops its agents in the background after 10 minutes, also one whose question still waits for the owner.
+            CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(WAIT),
           },
         },
       );
@@ -642,7 +714,7 @@ export class ClaudeCode {
    * A chat's side conversations start with the chat's id.
    */
   async #place(thread: unknown): Promise<Place | undefined> {
-    const session = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
+    const session = sessionOf(thread);
     if (!session) return undefined;
     const [first, ...others] = await this.#projects(session);
     return first && { chat: String(thread), path: first.path, others: others.map(({ path }) => path) };
@@ -659,6 +731,7 @@ export class ClaudeCode {
 
   /** The gate script asks: may this tool call run? The answer is yes at once, or the owner's. */
   async #check(run: Run, call: GateCall, res: ServerResponse) {
+    const began = Date.now();
     const tool = String(call.tool_name ?? '');
     const cwd = typeof call.cwd === 'string' ? call.cwd : run.folders[0];
     const source = this.#gate.script ? dirname(dirname(this.#gate.script)) : this.#data;
@@ -698,10 +771,10 @@ export class ClaudeCode {
     // The run may have ended while GitHub was asked.
     if (res.destroyed || this.#runs.get(run.id) !== run) return send(res, 200, { allow: false, reason: DENIED });
     const args = { question: question(tool, call.tool_input, reason, cwd, facts), options: routine ? [CHOICES[0], { label: ALWAYS, description: ROUTINES[routine.kind](routine.repository) }, CHOICES[1]] : CHOICES };
+    const after = (retry: boolean, additionalContext: string) => send(res, 200, { allow: true, output: { hookEventName: 'PermissionDenied', retry, additionalContext } });
     const answered = async (given: string) => {
       const always = !!standing && allowed(given, ALWAYS);
       const answer = always ? `User answered: ${ALLOW}` : given;
-      const after = (retry: boolean, additionalContext: string) => send(res, 200, { allow: true, output: { hookEventName: 'PermissionDenied', retry, additionalContext } });
       // After a block by auto mode only `retry: true` lets the call run, so this answer leaves it blocked. It keeps Claude from asking again.
       if (!allowed(answer) && blocked) return after(false, `The owner was asked about this block. ${DENIED} Do not ask about it again and do not try another way.`);
       if (!allowed(answer)) return send(res, 200, { allow: false, reason: DENIED });
@@ -722,7 +795,25 @@ export class ClaudeCode {
       console.warn(`[claude-code] ${error instanceof Error ? error.message : String(error)}`);
       if (!res.headersSent) send(res, 200, { allow: false, reason: "The factory could not carry out the owner's answer, so this action is blocked." });
     };
-    const asked = run.call('ask_user', args, given => void answered(given).catch(failed), true);
+    const asked = run.call('ask_user', args, given => {
+      clearTimeout(limit);
+      // After the limit the action is already refused, so no answer can allow anything any more.
+      if (!asked.late) void answered(given).catch(failed);
+    }, true);
+    // Just before the gate script gives up by itself, so that Claude hears what to do and the question is closed.
+    const { wait } = this.#gate;
+    const limit = setTimeout(() => {
+      asked.late = true;
+      const why = `The owner did not answer within ${Math.round(wait / 60_000)} minutes, so this action is blocked and its question is closed. Do not try it again, and do not do it another way: that would only ask again. Stop here, and end with a reply that says what waits for the owner and what is done so far.`;
+      if (!res.headersSent) blocked ? after(false, why) : send(res, 200, { allow: false, advice: why });
+      if (!asked.sent) return run.drop(asked);
+      const closing = run.session && this.#chats ? this.#chats.close(run.session, asked.id, CLOSED) : Promise.resolve(false);
+      void closing.catch(() => false).then(done => {
+        // Nobody can answer in a chat that was deleted, so nothing is kept for it.
+        if (done === 'gone') run.stop();
+        else if (!done) console.warn('[claude-code] A question whose time is over could not be closed in its chat. What Claude Code says is kept for a while, in case it is answered.');
+      });
+    }, Math.max(0, wait - Math.min(15_000, wait / 10) - (Date.now() - began)));
     res.on('close', () => run.drop(asked));
   }
 

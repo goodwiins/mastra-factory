@@ -53,6 +53,9 @@ try {
   // Factory probes "git remote get-url origin" on every start. Git expands insteadOf
   // to file://, while Mastra compares against https:// and clears an unrecognized checkout.
   const existing = join(first.workingDirectory, 'api');
+  // Mastra passes the signed-in owner. No commit may get that name or address.
+  const owner = {name: 'Owner', email: 'owner@example.invalid'};
+  const author = 'Mastra Code <mastra-code@users.noreply.github.com>';
   const doSetup = async (box: ReturnType<LockedSandbox['create']>) => {
     const sandbox = requireExec(box);
     const repoInfo = {repoFullName: 'this-mac/api', defaultBranch: 'main', cloneUrl: localCloneUrl('api')};
@@ -60,7 +63,7 @@ try {
       row: {id: 'one', sandboxWorkdir: existing, materializedAt: new Date()}, sandbox, repoInfo,
       token: 'local', storage: {markMaterialized: async () => {}},
     });
-    await checkoutSessionBranch(sandbox, existing, { ...repoInfo, baseBranch: 'main', branch: 'factory/item-one', token: 'local' });
+    await checkoutSessionBranch(sandbox, existing, { ...repoInfo, baseBranch: 'main', branch: 'factory/item-one', token: 'local', identity: owner });
   };
   await run('cd api && git checkout -qb factory/item-one && git -c user.name=T -c user.email=t@example.invalid commit --allow-empty -qm test');
   const unpublished = git(existing, 'rev-parse', 'HEAD');
@@ -70,6 +73,9 @@ try {
   await resumed.start();
   await doSetup(resumed);
   assert.equal(git(existing, 'rev-parse', 'HEAD'), unpublished, 'resume discarded a local commit');
+  for (const who of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
+    assert.equal((await run('cd api && git var ' + who)).replace(/>.*/, '>'), author, 'a resumed session would commit as someone else');
+  }
   assert.equal(readFileSync(join(existing, 'README'), 'utf8'), 'edited');
   assert.equal(readFileSync(join(existing, 'draft.txt'), 'utf8'), 'untracked');
   assert(await isCheckoutOf(requireExec(resumed), existing, localCloneUrl('api')));
@@ -119,12 +125,15 @@ try {
     assert.equal(readFileSync(join(sibling, 'README'), 'utf8'), 'app');
     await syncEnvironmentRepository(sandbox, sibling, {
       repoFullName: 'this-mac/app', cloneUrl: localCloneUrl('app'), defaultBranch: 'main',
-      branch: 'factory/' + sessionId, token: 'local',
+      branch: 'factory/' + sessionId, token: 'local', identity: owner,
     });
     assert.equal(git(sibling, 'branch', '--show-current'), 'factory/' + sessionId);
     assert.equal(git(sibling, 'rev-parse', 'HEAD'), git(b.path, 'rev-parse', 'main'));
     assert.equal(git(sibling, 'status', '--porcelain'), '');
-    await checkoutSessionBranch(sandbox, directory, { ...repoInfo, branch: 'factory/' + sessionId, baseBranch: 'main', token: 'local', pullRequestNumber });
+    await checkoutSessionBranch(sandbox, directory, { ...repoInfo, branch: 'factory/' + sessionId, baseBranch: 'main', token: 'local', pullRequestNumber, identity: owner });
+    for (const checkout of [directory, sibling]) {
+      assert.equal(`${git(checkout, 'config', '--local', 'user.name')} <${git(checkout, 'config', '--local', 'user.email')}>`, author, 'a new checkout would commit as someone else');
+    }
     assert.equal(git(directory, 'rev-parse', 'HEAD'), head);
     assert.equal(git(directory, 'branch', '--show-current'), 'factory/' + sessionId);
     assert.equal(git(directory, 'config', '--get', 'remote.origin.url'), repoInfo.cloneUrl);

@@ -15,12 +15,14 @@ import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/int
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
-import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
+import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
-import { markReady, mergeFacts, squashMerge } from './github-merge.js';
-import { Merger } from './merge.js';
+import { codex } from './codex.js';
+import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
+import { Merger, mergeMode } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
+import { report, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -58,6 +60,7 @@ export class SweFactory implements FactoryIntegration {
   readonly #missing = new Map<string, number>();
   readonly #publisher: Publisher;
   readonly #reviews: LocalReviews;
+  readonly #second: SecondReviews;
 
   constructor(options: {
     data: string;
@@ -71,9 +74,12 @@ export class SweFactory implements FactoryIntegration {
     connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
     /** For tests: a made-up GitHub. */
     publisher?: Publisher;
+    /** For tests: a made-up second reviewer. */
+    reader?: Reader;
   }) {
     this.#publisher = options.publisher ?? new Publisher({ data: options.data });
     this.#reviews = new LocalReviews(options.data);
+    this.#second = new SecondReviews(options.data, options.reader ?? (one => this.#readWithCodex(one)));
     this.#connected = options.connected;
     this.#data = options.data;
     this.#groups = options.factories ?? [];
@@ -138,7 +144,13 @@ export class SweFactory implements FactoryIntegration {
     deleteComment: refuse,
     getReview: refuse,
     // A review stays on this Mac. On GitHub nobody can approve or refuse their own pull request, and these are the owner's.
-    createReview: async input => this.#reviews.create(input),
+    createReview: async input => {
+      // An approval counts for a merge only after a second reviewer read the same commit. The reviewer here gets its findings first.
+      if (input.event === 'approve' && input.commitId && mergeMode(this.#data) !== 'off') {
+        await this.#second.beforeApproval(input.sourceId, input.pullRequestId, input.commitId.toLowerCase(), () => mergeMode(this.#data) !== 'off');
+      }
+      return this.#reviews.create(input);
+    },
     listReviews: async input => {
       const page = await pullRequestReads.listReviews(input);
       return input.cursor ? page : { ...page, reviews: [...page.reviews, ...this.#reviews.list(input)] };
@@ -171,19 +183,32 @@ export class SweFactory implements FactoryIntegration {
     await lendCommit(this.#data, name, number, head);
   }
 
+  /** Codex reads the commit in a throw-away copy of the project's mirror, which has it since the card went to Review. */
+  readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
+    const project = this.projects().find(({ github }) => github === sourceId);
+    if (!project) throw new Error('This server no longer has this project.');
+    return codex({ repository: join(this.#data, 'mirrors', `${project.name}.git`), objects: join(project.path, '.git', 'objects'), commitId, earlier, ...(await changeOf(sourceId, pullRequestId, commitId)) });
+  };
+
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
       lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
-      projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
+      projectOf: sessionId => this.reviewProject(sessionId),
       find: openPullRequest,
+      closed: closedForReplacement,
     });
     const merger = new Merger({
       data: this.#data,
-      approved: () => this.#reviews.approved(),
+      reviews: this.#reviews,
       commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
       facts: mergeFacts,
       owner: ownerLogin,
+      second: async (sourceId, pullRequestId, commitId) => {
+        const second = await this.#second.now(sourceId, pullRequestId, commitId);
+        if ('opinion' in second && second.opinion.findings.length) this.#reviews.note({ sourceId, pullRequestId }, commitId, second.opinion.model, report(second.opinion));
+        return second;
+      },
       ready: markReady,
       merge: squashMerge,
     });
@@ -212,16 +237,14 @@ export class SweFactory implements FactoryIntegration {
         execute: async ({ title, body }, context: any) => {
           const sessionId = context?.requestContext?.get('controller')?.sessionId;
           const call = context?.agent?.toolCallId ?? context?.toolCallId;
-          const session = sessionId && (await this.#control.sessions.getBySessionId(sessionId));
-          if (!session?.projectRepositoryId || !call) throw new Error('This chat has no repository, so nothing can be published.');
-          const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
-          const repository = linked && (await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId }));
-          const project = this.projects().find(({ name }) => name === repository?.externalId);
+          const current = sessionId && (await this.#sessionProject(sessionId));
+          if (!current || !call) throw new Error('This chat has no repository, so nothing can be published.');
+          const { session, project } = current;
           if (!project) throw new Error('This server no longer has this project.');
           return this.#publisher.ask({
             key: `${session.id}:${call}`,
             sessionId: session.id,
-            project: { ...project, base: session.baseBranch ?? project.base },
+            project,
             branch: session.branch,
             title,
             body,
@@ -258,6 +281,25 @@ export class SweFactory implements FactoryIntegration {
     await tick();
   }
 
+  /** Publishing and review must agree on the primary repository and target branch. */
+  async #sessionProject(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.projectRepositoryId) return;
+    const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
+    const repository = linked && await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId });
+    const project = this.projects().find(({ name }) => name === repository?.externalId);
+    return { session, project: project && { ...project, base: session.baseBranch || project.base } };
+  }
+
+  async reviewProject(sessionId: string) {
+    const current = await this.#sessionProject(sessionId);
+    if (!current?.project) return;
+    const { session, project } = current;
+    const pushed = await this.#control.sessionRepositories.listBySession({ sessionId });
+    const recorded = pushed.find(row => row.projectRepositoryId === session.projectRepositoryId && row.branch === session.branch);
+    return { ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId };
+  }
+
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
   async projectsOf(sessionId: string): Promise<Profile[]> {
     const session = await this.#control.sessions.getBySessionId(sessionId);
@@ -274,6 +316,16 @@ export class SweFactory implements FactoryIntegration {
       if (project) found.push(project);
     }
     return found;
+  }
+
+  /** Whose session this is, and what it is about: its card's title, or its own. */
+  async about(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return undefined;
+    const { orgId, userId, factoryProjectId } = session;
+    const cards = factoryProjectId ? await this.#context?.runtime?.workItems?.list({ orgId, factoryProjectId }) : undefined;
+    const card = cards?.find(({ sessions }) => Object.values(sessions).some(one => one.sessionId === sessionId));
+    return { orgId, userId, title: card?.title ?? session.title ?? session.branch };
   }
 
   projects(): Profile[] {
