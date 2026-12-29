@@ -39,7 +39,7 @@ A `git push` in a session goes to `.data/outbox/<session>`, not to GitHub. The s
 
 In every factory, each `-my-mac` session works in its own Git worktree of the project, on the card's branch: `.claude/worktrees/factory-<session>`, or the worktree that already has that branch. This keeps agents out of each other's files, and the gate turns away the changes to your main folder that it can see. It is not a lock: a script that an agent runs can still reach that folder. `.env` files and installed packages are not in a worktree. A new worktree starts from what this Mac last fetched from GitHub, and the agent is told to fetch and move it forward before its first change.
 
-The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
+The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed, or another session that worked in it still exists. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
 ## On this Mac
 

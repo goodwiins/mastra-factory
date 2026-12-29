@@ -140,6 +140,16 @@ try {
   assert.deepEqual(await sweep(project, others), [before]);
   console.log('PASS a copy that does not say who made it stays, until the factory that has its session takes it over');
 
+  // A second session of a card works in the first one's copy. For a review it can be on a commit without a branch, and then the branch does not show that it is in use.
+  const card = { id: id(15), branch: 'factory/item-15' }, reviewed = await copyFor(project, card);
+  assert.equal(await copyFor(project, { ...card, id: id(16) }), reviewed);
+  git(reviewed, 'checkout', '-q', '--detach');
+  const without = (...deleted: number[]) => async ({ session }: { session: string }) => !deleted.map(id).includes(session);
+  assert.deepEqual(await sweep(project, without(15)), []);
+  assert(existsSync(reviewed));
+  assert.deepEqual(await sweep(project, without(15, 16)), [reviewed]);
+  console.log('PASS a copy stays while a second session that worked in it exists, also on a commit without a branch');
+
   // NOUS: the main folder is on an old commit that ignores these files, while newer branches keep some of them in Git.
   const item = { id: id(14), branch: 'factory/item-14' }, newer = await copyFor(project, item);
   writeFileSync(join(newer, '.gitignore'), '.claude/skills/*\n!.claude/skills/one/\n');
