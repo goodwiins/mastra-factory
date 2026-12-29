@@ -8,7 +8,7 @@
  *
  * The verdict stays on this Mac: on the card, and in the data folder. GitHub is only read.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { DispatcherBoardEngine } from '@mastra/factory';
@@ -22,7 +22,7 @@ import type { WorkItemsStorage } from '@mastra/factory/storage/domains/work-item
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Card = NonNullable<Awaited<ReturnType<WorkItemsStorage['get']>>>;
-type Project = { name: string; github?: string };
+type Project = { name: string; github?: string; base: string };
 type Match = { name: string; pull: OpenPullRequest };
 type Binding = Awaited<ReturnType<WorkItemsStorage['listActiveRunBindings']>>[number];
 export type OpenPullRequest = {
@@ -44,7 +44,7 @@ export type ReviewOptions = {
   /** The project a chat works on. */
   projectOf: (sessionId: string) => Promise<Project | undefined>;
   /** The open pull request of exactly this branch of this repository. */
-  find: (github: string, branch: string) => Promise<OpenPullRequest | undefined>;
+  find: (github: string, branch: string, base: string) => Promise<OpenPullRequest | undefined>;
   /** For tests: the wait between tries. */
   wait?: number;
 };
@@ -57,8 +57,11 @@ const RETRY_WORKERS = 3;
 const LONGEST = 19_000;
 
 /** The open pull request from exactly this branch, out of GitHub's list. One from a fork does not count. */
-export function pickOpen(rows: Record<string, any>[], branch: string): OpenPullRequest | undefined {
-  const raw = rows.find(({ state, head, base }) => state === 'open' && head.ref === branch && head.repo?.id === base.repo.id);
+export function pickOpen(rows: Record<string, any>[], branch: string, target: string): OpenPullRequest | undefined {
+  const matches = rows.filter(({ state, head, base }) =>
+    state === 'open' && head.ref === branch && base.ref === target && head.repo?.id === base.repo.id);
+  if (matches.length !== 1) return undefined;
+  const raw = matches[0];
   return raw && {
     repositoryId: raw.base.repo.id,
     number: raw.number,
@@ -164,9 +167,10 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const board = (await toBoardSource(this.#boards).load(card)).get(card.board);
     const records = card.metadata?.outcomeRecords as Record<string, { outcome?: string; at?: string }> | undefined;
     const record = records?.[stage];
-    if (!board || pullRequestReviewPhase(board) !== stage || record?.outcome !== 'approve') return undefined;
+    if (!board || pullRequestReviewPhase(board) !== stage || record?.outcome !== 'approve' || !record.at) return undefined;
+    if (tiedWithPreviousVisit(card, stage, record.at)) return undefined;
     const entered = Date.parse(card.stageHistory.filter(one => one.stage === stage).at(-1)?.enteredAt ?? '');
-    const reported = Date.parse(record.at ?? '');
+    const reported = Date.parse(record.at);
     const verdict = verdicts.filter(({ at }) => Date.parse(at) <= reported).at(-1);
     if (verdict?.state !== 'approved' || !(Date.parse(verdict.at) >= entered)) return undefined;
     if (verdicts.some(({ state, at }) => state === 'changes-requested' && !(Date.parse(at) <= reported))) return undefined;
@@ -252,9 +256,11 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     for (const { sessionId, branch } of Object.values(card.sessions)) {
       if (!branch) continue;
       const project = await this.#options.projectOf(sessionId);
-      if (!project?.github || seen.has(`${project.github} ${branch}`)) continue;
-      seen.add(`${project.github} ${branch}`);
-      const pull = await this.#options.find(project.github, branch);
+      if (!project?.github || !project.base) continue;
+      const key = `${project.github} ${branch} ${project.base}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pull = await this.#options.find(project.github, branch, project.base);
       if (pull) return { name: project.name, pull };
     }
     return undefined;
@@ -327,7 +333,21 @@ export class LocalReviews {
 
   list(pullRequest: PullRequest): Review[] {
     const file = this.#file(pullRequest);
-    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    if (!existsSync(file)) return [];
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(saved) || !saved.every(row => row &&
+      ['approved', 'changes-requested', 'commented'].includes(row.state) &&
+      typeof row.submittedAt === 'string' && Number.isFinite(Date.parse(row.submittedAt)) &&
+      (row.commitId === null || typeof row.commitId === 'string'))) {
+      throw new Error('Invalid review history.');
+    }
+    return saved;
+  }
+
+  verdicts(pullRequest: PullRequest): Verdict[] {
+    return this.list(pullRequest)
+      .filter(({ state }) => state !== 'commented')
+      .map(({ state, commitId, submittedAt }) => ({ state, commitId, at: submittedAt ?? '' }));
   }
 
   /** Each pull request that was approved here at some time, with all its verdicts, oldest first. */
@@ -337,10 +357,13 @@ export class LocalReviews {
       const [, owner, repository, pullRequestId] = /^([A-Za-z0-9-]+)__([A-Za-z0-9._-]+)-([1-9]\d*)\.json$/.exec(file) ?? [];
       if (!owner || !repository || !pullRequestId) return [];
       const sourceId = `${owner}/${repository}`;
-      const verdicts = this.list({ sourceId, pullRequestId })
-        .filter(({ state }) => state !== 'commented')
-        .map(({ state, commitId, submittedAt }): Verdict => ({ state, commitId, at: submittedAt ?? '' }));
-      return verdicts.some(({ state }) => state === 'approved') ? [{ sourceId, pullRequestId, verdicts }] : [];
+      try {
+        const verdicts = this.verdicts({ sourceId, pullRequestId });
+        return verdicts.some(({ state }) => state === 'approved') ? [{ sourceId, pullRequestId, verdicts }] : [];
+      } catch {
+        console.warn(`[review] Cannot read reviews/${file}. This pull request will wait until the file is repaired.`);
+        return [];
+      }
     });
   }
 
@@ -353,7 +376,14 @@ export class LocalReviews {
 
   #add(input: PullRequest, review: Review) {
     mkdirSync(join(this.#data, 'reviews'), { recursive: true });
-    writeFileSync(this.#file(input), JSON.stringify([...this.list(input), review], null, 2), { mode: 0o600 });
+    const file = this.#file(input);
+    const temp = `${file}.new`;
+    try {
+      writeFileSync(temp, JSON.stringify([...this.list(input), review], null, 2), { mode: 0o600 });
+      renameSync(temp, file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
   }
 
   /** `details` is what Mastra keeps on the card and gives to the builder. */

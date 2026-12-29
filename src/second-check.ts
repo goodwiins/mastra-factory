@@ -100,7 +100,8 @@ for (const [name, state, more, expected, log] of cases) {
   const done: string[] = [];
   let calls = 0;
   await new Merger({
-    data: folder, approved: () => [{ sourceId: 'made-up/sample', pullRequestId: '1', verdicts: [] }], commit: async () => commit, facts: async () => ({ ...good, ...more }), owner: async () => 'owner',
+    data: folder, reviews: { approved: () => [{ sourceId: 'made-up/sample', pullRequestId: '1', verdicts: [] }], verdicts: () => [] },
+    commit: async () => commit, facts: async () => ({ ...good, ...more }), owner: async () => 'owner',
     second: async () => (calls++, state), ready: async () => void done.push('ready'), merge: async () => void done.push('merge'),
   }).round();
   const said = readFileSync(join(folder, 'logs', 'merges.log'), 'utf8');

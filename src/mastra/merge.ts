@@ -11,8 +11,9 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
-import type { Verdict } from './review.js';
+import type { LocalReviews, Verdict } from './review.js';
 import { blocking, type Second } from './second.js';
 
 export type MergeFacts = {
@@ -32,15 +33,14 @@ export type MergeFacts = {
   files?: string[];
   checks: { name: string; state: 'green' | 'pending' | 'failed' }[];
   /** People who asked for changes on GitHub and have not taken that back. */
-  objections: string[];
+  objections?: string[];
   /** The files that changed in the main branch since this branch left it. Nothing when the list is not complete. */
   moved?: string[];
 };
-export type Approved = { sourceId: string; pullRequestId: string; verdicts: Verdict[] };
 export type Check = { id: number; name: string; conclusion: string | null; app?: { id: number } | null };
 export type MergeOptions = {
   data: string;
-  approved: () => Approved[];
+  reviews: Pick<LocalReviews, 'approved' | 'verdicts'>;
   /** The commit that the reviewer approved, when its card waits in Review and nobody works on it. */
   commit: (externalId: string, verdicts: Verdict[]) => Promise<string | undefined>;
   facts: (sourceId: string, number: string) => Promise<MergeFacts | undefined>;
@@ -84,6 +84,7 @@ export function decide(facts: MergeFacts, commit: string, owner: string): Answer
   if (!facts.own) return ask('It comes from another repository or does not go into the main branch.');
   if (facts.author?.toLowerCase() !== owner.toLowerCase()) return ask('Someone else opened it.');
   if (facts.labels.some(label => /^(hold|do[ -]not[ -]merge|wip)$/i.test(label))) return ask('A label holds it.');
+  if (!facts.objections) return wait('The GitHub reviews could not be read in full.');
   if (facts.objections.length) return ask(`${facts.objections.join(', ')} asked for changes on GitHub.`);
   if (SKIPS.test(`${facts.title}\n${facts.body}`)) return ask('Its text would make GitHub skip the checks.');
   if (!facts.files?.length) return ask('The list of changed files could not be read in full.');
@@ -130,8 +131,9 @@ export class Merger {
   readonly #said = new Map<string, string>();
   /** When a pull request was seen closed. It is looked at again after an hour, in case it was opened again. */
   readonly #closed = new Map<string, number>();
-  /** Those whose merge failed. They come last, so that they do not hold up the others. */
-  readonly #failed = new Set<string>();
+  /** Try unfailed PRs first, then the least recently failed one. */
+  readonly #failed = new Map<string, number>();
+  #failureOrder = 0;
   #busy = false;
 
   constructor(options: MergeOptions) {
@@ -155,19 +157,22 @@ export class Merger {
     if (this.#busy || this.mode === 'off') return;
     this.#busy = true;
     try {
-      const { approved, commit, facts: read, owner, ready, merge, second } = this.#options;
-      const all = approved().map(one => ({ ...one, name: `${one.sourceId}#${one.pullRequestId}` }));
-      all.sort((a, b) => Number(this.#failed.has(a.name)) - Number(this.#failed.has(b.name)));
+      const { reviews, commit, facts: read, owner, ready, merge, second } = this.#options;
+      const all = reviews.approved().map(one => ({ ...one, name: `${one.sourceId}#${one.pullRequestId}` }));
+      all.sort((a, b) => (this.#failed.get(a.name) ?? 0) - (this.#failed.get(b.name) ?? 0));
       for (const { sourceId, pullRequestId, verdicts, name } of all) {
         if (Date.now() - (this.#closed.get(name) ?? 0) < AGAIN) continue;
         let merging = false;
         try {
           const facts = await read(sourceId, pullRequestId);
           if (!facts?.open) {
+            this.#failed.delete(name);
             this.#closed.set(name, Date.now());
             continue;
           }
-          const commitId = await commit(`github:${facts.repositoryId}:pull-request:${pullRequestId}`, verdicts);
+          const externalId = `github:${facts.repositoryId}:pull-request:${pullRequestId}`;
+          const unchanged = () => isDeepStrictEqual(verdicts, reviews.verdicts({ sourceId, pullRequestId }));
+          const commitId = unchanged() && await commit(externalId, verdicts);
           if (!commitId) {
             this.#say(name, 'waits: No approval by the reviewer counts now, or someone still works on it.');
             continue;
@@ -182,6 +187,12 @@ export class Merger {
           if (act === 'wait') this.#say(name, `waits: ${why}`);
           if (act === 'owner') this.#say(name, `needs you: ${why}`);
           if (act !== 'ready' && act !== 'merge') continue;
+          // A run may have started or the card moved during the other reads. Check
+          // the verdict file synchronously after the last await, including for drafts.
+          if (await commit(externalId, verdicts) !== commitId || !unchanged()) {
+            this.#say(name, 'waits: The review changed or a run started during this round.');
+            continue;
+          }
           // Read again: the owner may have turned it off while GitHub was read.
           const mode = this.mode;
           if (mode === 'try') this.#say(name, act === 'ready' ? 'would be marked ready, then merged' : `would be merged at ${commitId}`);
@@ -193,13 +204,14 @@ export class Merger {
           }
           merging = true;
           await merge(sourceId, pullRequestId, commitId);
+          this.#failed.delete(name);
           this.#say(name, `MERGED at ${commitId}`);
           return;
         } catch (error) {
           this.#say(name, `failed: ${error instanceof Error ? error.message : error}`);
           if (merging) {
             // GitHub may have merged it all the same, so nothing else is merged in this round.
-            this.#failed.add(name);
+            this.#failed.set(name, ++this.#failureOrder);
             return;
           }
         }

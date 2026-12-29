@@ -91,6 +91,18 @@ git(path, 'push', '-q', 'origin', 'main');
 const five = await session({ remote: () => join(T, 'nowhere.git'), every: 0 });
 ok('what the owner fetched or pushed later counts, not an older download', five.at === mine, five);
 
+// An origin update can arrive during the download cache window. Even two commits
+// in one second, or a machine clock behind the other one, have an order in Git.
+await session(good);
+for (const skew of [0, 120]) {
+  clock -= 60 + skew;
+  const tip = commit(path, `descendant, clock behind by ${skew}s`);
+  git(path, 'push', '-q', 'origin', 'main');
+  const cached = await session({ ...good, every: 60_000 });
+  ok(`a cached parent cannot replace a local descendant (skew ${skew}s)`, cached.at === tip, { tip, cached });
+}
+clock += 180;
+
 git(other, 'checkout', '-q', '-b', 'rewritten', old);
 const again = commit(other, 'rewritten on GitHub');
 git(other, 'push', '-q', '--no-verify', 'origin', '+rewritten', ':gone');

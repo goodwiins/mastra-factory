@@ -3,7 +3,7 @@
  * service and review tool do the work here. Everything else is made up: the project, the card, the
  * pull request and GitHub's answers. No agent, no Git, no network, no real data. Git: review-git-check.ts.
  */
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { mock } from 'node:test';
 import { join } from 'node:path';
@@ -20,6 +20,7 @@ import { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/bas
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 
 import { LocalReviews, MOST_REVIEWS, pickOpen, ReviewBoardEngine } from './mastra/review.js';
+import { Merger } from './mastra/merge.js';
 
 let bad = 0;
 const ok = (name: string, good: unknown, detail: unknown = '') => {
@@ -38,12 +39,12 @@ const row = (number: number, branch: string, sha: string, more: object = {}) => 
 let rows: any[] = [], asked = 0, down = 0;
 const lookups: string[] = [];
 let duringLookup: ((branch: string) => Promise<void>) | undefined;
-const find = async (github: string, branch: string) => {
+const find = async (github: string, branch: string, base: string) => {
   asked++;
   lookups.push(branch);
   await duringLookup?.(branch);
   if (down-- > 0) throw new Error('GitHub did not answer.');
-  return github === GITHUB ? pickOpen(rows, branch) : undefined;
+  return github === GITHUB ? pickOpen(rows, branch, base) : undefined;
 };
 /** What the reviewer's copies can load, by pull request, and what is not on this Mac. */
 const lent = new Map<number, string>(), missing = new Set<string>([third]);
@@ -69,7 +70,10 @@ const link = await control.projectRepositories.link({ orgId, connectionId: conne
 const boards = createBoardRegistry();
 let working = false;
 const context = { runs: { inFlight: async () => working, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
-const engine = new ReviewBoardEngine(context, { lend, projectOf: async () => ({ name: 'sample', github: GITHUB }), find, wait: 1 });
+const engine = new ReviewBoardEngine(context, {
+  lend, find, wait: 1,
+  projectOf: async id => ({ name: 'sample', github: GITHUB, base: (await control.sessions.getBySessionId(id))!.baseBranch }),
+});
 const plain = new DispatcherBoardEngine(context);
 
 const reviews = new LocalReviews(data);
@@ -84,12 +88,12 @@ const versionControl = new Proxy({
 let count = 0;
 /** A chat that works on the card in a phase, as Mastra starts one. */
 const start = async (cardId: string, role: string, branch: string) => {
-  const sessionId = `session-${++count}`;
-  await control.sessions.create({ sessionId, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
+  const kickoffKey = `session-${++count}`;
+  const { sessionId } = await control.sessions.create({ sessionId: kickoffKey, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
   const card = (await cards.get({ orgId, id: cardId }))!;
   const { binding } = await cards.prepareRunStart({
     orgId, userId, factoryProjectId, role, workItem: { id: cardId, input: { title: card.title } },
-    session: { sessionId, branch, threadId: sessionId }, resourceId: sessionId, kickoffKey: sessionId, kickoffMessage: null,
+    session: { sessionId, branch, threadId: sessionId }, resourceId: sessionId, kickoffKey, kickoffMessage: null,
   });
   await cards.markPendingStart(binding.id, 'sent');
   return { sessionId, binding };
@@ -394,6 +398,69 @@ await report(card.id, builder, 'review', { reason: 'After the owner.' });
 answer = await review(card.id, 'request-changes', 'Verdict: request changes\n\nOnce more.');
 ok('and the count starts again after that', answer === 'moved' && (await at(card.id)).stages[0] === 'execute', answer);
 ok('still nothing was written to GitHub', published.length === 0, published);
+
+const target = await newCard('Two bases', 'factory/two-bases');
+const release = row(40, 'factory/two-bases', first, { base: { ref: 'release', repo: { id: 11 } } });
+const main = row(41, 'factory/two-bases', first);
+rows = [release];
+await report(target.id, target, 'review', { reason: 'PR for main.' });
+ok('a PR against another base is not lent or attached', !lent.has(40) && (await at(target.id)).stages[0] === 'execute');
+rows = [release, main];
+await engine.retry();
+ok('recovery chooses the session base even if it is listed second', (await at(target.id)).metadata?.openPullRequestNumber === 41 && lent.has(41));
+ok('two matching PRs are ambiguous', !pickOpen([main, { ...main, number: 42 }], 'factory/two-bases', 'main'));
+
+// Re-enter Review at precisely the instant of approval. The earlier visit cannot count.
+rows = [row(7, BRANCH, second)];
+await human(card.id, 'pr-review');
+mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+try {
+  await review(card.id, 'approve', 'Good.');
+  ok('a new approval counts before a move', (await mergeable()) === second);
+  const left = await human(card.id, 'execute'), back = await human(card.id, 'pr-review');
+  ok('a round trip in the approval millisecond requires another review',
+    left.status === 'accepted' && back.status === 'accepted' && !(await mergeable()));
+} finally {
+  mock.timers.reset();
+}
+
+// Approval can change during any of the asynchronous parts of a merge round.
+await new Promise(done => setTimeout(done, 110));
+writeFileSync(join(data, 'merge.json'), '{"mode":"on"}');
+for (const point of ['facts', 'second', 'active run', 'board read', 'unchanged']) {
+  await review(card.id, 'approve', 'Good.');
+  ok(`approved at the start of the round (${point})`, (await mergeable()) === second);
+  const act: string[] = [];
+  let reads = 0;
+  const revoke = () => reviews.create({ sourceId: GITHUB, pullRequestId: '7', event: 'request-changes', commitId: second, body: 'Stop.' } as never);
+  await new Merger({
+    data, reviews,
+    commit: async (id, recorded) => {
+      const approved = await engine.approved(id, recorded);
+      if (++reads === 2 && point === 'board read') revoke();
+      return approved;
+    },
+    facts: async () => {
+      if (point === 'facts') revoke();
+      return { repositoryId: 11, open: true, own: true, draft: point === 'second', author: 'owner', title: 'OK', body: '', labels: [],
+        headSha: second, state: 'clean', files: ['a.ts'], checks: [{ name: 'test', state: 'green' }], objections: [], moved: [] };
+    },
+    owner: async () => 'owner',
+    second: async () => {
+      if (point === 'second') revoke();
+      if (point === 'active run') working = true;
+      return { state: 'approved' } as never;
+    },
+    ready: async () => void act.push('ready'), merge: async () => void act.push('merge'),
+  }).round();
+  working = false;
+  ok(`only an unchanged approval reaches GitHub (${point})`, act.join() === (point === 'unchanged' ? 'merge' : ''), act);
+}
+
+for (const damaged of ['[', '{}', '[null]', '[{"state":"approved"}]']) {
+  writeFileSync(join(data, 'reviews', 'made-up__sample-8.json'), damaged);
+  ok('one damaged review does not hide healthy PRs', reviews.approved().map(one => one.pullRequestId).join() === '7');
+}
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

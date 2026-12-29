@@ -57,6 +57,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     speak('STARTED.');
     if (message.content.includes('short')) say({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
     say({ type: 'result', is_error: false, result: 'x', usage: {} });
+    if (message.content.includes('crash')) process.exit(17);
+    if (message.content.includes('signal')) process.kill(process.pid, 'SIGTERM');
     await new Promise(done => setTimeout(done, ambient ? 60_000 : 1_000));
     if (message.content.includes('quiet')) process.exit(0);
     say({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
@@ -187,6 +189,10 @@ ok('also when that work was over just before the turn was', short.name === 'ask_
 await soon(short.answer('Deny'));
 const six = await ask(4413, 'background quiet');
 ok('background work that ends without a word ends the turn too', /STARTED/.test(six.first.words) && !six.first.calls.length && !six.first.error, six.first);
+for (const [how, reason] of [['crash', '17'], ['signal', 'SIGTERM']]) {
+  const { first } = await ask(4413, `background ${how}`);
+  ok(`an intermediate success does not hide a background ${how}`, first.error.includes(reason) && first.words.includes('STARTED.'), first);
+}
 const seven = await soon(ask(4413, 'background ambient'), 5_000);
 ok('what is not part of the work does not hold the turn', /STARTED/.test(seven?.first.words ?? '') && !seven?.first.calls.length && !seven?.first.error, seven?.first);
 

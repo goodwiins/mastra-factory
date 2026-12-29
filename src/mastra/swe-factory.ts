@@ -199,7 +199,7 @@ export class SweFactory implements FactoryIntegration {
     });
     const merger = new Merger({
       data: this.#data,
-      approved: () => this.#reviews.approved(),
+      reviews: this.#reviews,
       commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
       facts: mergeFacts,
       owner: ownerLogin,
@@ -290,12 +290,12 @@ export class SweFactory implements FactoryIntegration {
     const links = await this.#control.projectRepositories.listByProject({ orgId, factoryProjectId });
     const own = links.filter(({ id }) => id === projectRepositoryId);
     const found: Profile[] = [];
-    for (const { repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
+    for (const { id, repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
       const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
       const project = this.projects().find(({ name }) => name === repository?.externalId);
       // Never go on in another project's folder when the chat's own one is not here.
       if (!project && !found.length) return [];
-      if (project) found.push(project);
+      if (project) found.push(id === projectRepositoryId ? { ...project, base: session.baseBranch || project.base } : project);
     }
     return found;
   }
