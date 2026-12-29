@@ -35,6 +35,8 @@ const EVERY = 5 * 60_000;
 /** A session waits this long for a download, then starts with what is there. The download may still finish for the next one. */
 const PATIENCE = 20_000;
 const LONGEST = 120_000;
+/** The author of every commit made in a session. */
+const AUTHOR: Record<string, string> = { 'user.name': 'Mastra Code', 'user.email': 'mastra-code@users.noreply.github.com' };
 const downloads = new Map<string, { at: number; done: Promise<boolean> }>();
 
 const SYSTEM = ['/System', '/usr', '/bin', '/sbin', '/Library', '/opt/homebrew', '/private/etc', '/private/var/db', '/dev'];
@@ -504,6 +506,11 @@ export class LockedSandbox extends FactorySandbox<Record<string, never>> {
           }
           return result;
         }
+      }
+      // At every start, Factory writes the signed-in owner's name and email into the checkout. Commits can become
+      // public, so they get an address that belongs to nobody. Sessions from before this get it at their next start.
+      if (command === 'git' && args?.length === 5 && args[0] === '-C' && args[2] === 'config' && AUTHOR[args[3]] && checkouts.has(args[1])) {
+        return execute(command, [...args.slice(0, 4), AUTHOR[args[3]]], options);
       }
       // On a fresh clone only, Git can create the session branch without rescanning
       // every file when the fetched commit is already checked out. A different base
