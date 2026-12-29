@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { Chats } from './mastra/chats.js';
+import { codex } from './mastra/codex.js';
 import { agreed, Merger, type MergeFacts } from './mastra/merge.js';
 import { LocalReviews } from './mastra/review.js';
 import { ANSWER, blocking, NotNow, opinion, report, SecondReviews, type Finding, type Second } from './mastra/second.js';
@@ -33,7 +35,11 @@ ok('an older P0 does', blocking({ ...finding, severity: 'P0', preexisting_on_bas
 const all = { read_everything: true, summary: 's' };
 for (const answer of [undefined, null, 'PASS', {}, all, { ...all, summary: undefined, findings: [] }, { ...all, findings: {} }, { ...all, findings: [null] }, { ...all, findings: [{ ...finding, severity: 'high' }] }, { ...all, findings: [{ ...finding, in_spec_scope: undefined }] }, { summary: 's', findings: [] }, { ...all, read_everything: false, findings: [] }, { ...all, read_everything: 'true', findings: [] }])
   ok(`no approval from ${JSON.stringify(answer)}`, await fails(() => opinion(commit, 'm', answer)));
-ok('the form asks for every field', (ANSWER.properties.findings as any).items.required.length === Object.keys(finding).length);
+ok('the form asks for every field', (ANSWER.properties?.findings as any)?.items.required.length === Object.keys(finding).length);
+for (const [field, value] of [['severity', ['P1']], ['line', undefined], ['line', 3.5], ['line', '3'], ['extra', true]] as const) {
+  ok(`reject malformed ${field} (${JSON.stringify(value)})`, await fails(() => verdict({ ...finding, [field]: value })));
+}
+ok('reject extra answer fields', await fails(() => opinion(commit, 'm', { ...all, findings: [], extra: 'value' })));
 ok('a line break in a finding starts no new line', !/^## /m.test(report(opinion(commit, 'm', { ...all, findings: [finding] }))));
 
 // Asking once, failing, trying again.
@@ -76,9 +82,60 @@ let finish = (_: unknown) => {};
 answer = () => new Promise(done => (finish = done));
 const slow = 'd'.repeat(40);
 ok('a long review does not hold up the round', (await second.now(...id, slow)).state === 'running');
+const chats = new Chats([], async () => undefined, () => second.status());
+const joined = second.about(...id, slow);
+const running = await chats.status();
+ok('idle reports one working reviewer even outside a chat', running.length === 1 && running[0].kind === 'agent' &&
+  running[0].title.includes('made-up/sample#1') && running[0].since <= Date.now(), running);
 finish({ ...all, findings: [] });
-await new Promise(done => setTimeout(done, 20));
+await joined;
+ok('the finished reviewer disappears from idle', !(await chats.status()).length);
 ok('its answer counts in the next one', (await second.now(...id, slow)).state === 'approved');
+
+// A synchronous reader error used to leave a settled promise in the running map forever.
+let attempts = 0;
+const syncFailure = new SecondReviews(data, () => {
+  if (++attempts === 1) throw new Error('unavailable');
+  return Promise.resolve({ model: 'model', answer: { ...all, findings: [] } });
+});
+try {
+  ok('first synchronous failure is reported', (await syncFailure.about(id[0], '2', commit)).state === 'failed');
+  ok('a failed reader leaves no running work', !syncFailure.status().length);
+  Date.now = () => clock() + 11 * 60_000;
+  ok('a synchronous error can recover after the pause', (await syncFailure.about(id[0], '2', commit)).state === 'approved' && attempts === 2, attempts);
+} finally { Date.now = clock; }
+
+let enabled = false;
+const cancelled = new SecondReviews(data, async () => {
+  if (enabled) return { model: 'model', answer: { ...all, findings: [] } };
+  // An absent local repository ensures this test can never start a real review.
+  return codex({ repository: join(data, 'absent.git'), objects: data, commitId: commit, baseId: next, title: '', body: '' }, () => enabled);
+});
+const stopped = await cancelled.about(id[0], '4', commit);
+ok('switching off during lookup stops preparation', stopped.state === 'failed' && /switched off/.test(stopped.why) && !cancelled.status().length);
+enabled = true;
+ok('turning reviews back on has no failure delay', (await cancelled.about(id[0], '4', commit)).state === 'approved');
+
+// Never lift a block by trusting the verdict field of a damaged cache.
+const cache = join(data, 'second-reviews', 'made-up__sample-3.json');
+const clear = opinion(commit, 'model', { ...all, findings: [] });
+for (const [reason, saved] of [
+  ['truncated', '['], ['inconsistent', JSON.stringify([{ ...clear, findings: [finding] }])],
+  ['partial', JSON.stringify([{ commitId: commit, verdict: 'approved' }])],
+  ['duplicate', JSON.stringify([clear, opinion(commit, 'model', { ...all, findings: [finding] })])],
+] as const) {
+  writeFileSync(cache, saved);
+  const result = await second.about(id[0], '3', commit).catch(() => ({ state: 'threw' }));
+  ok(`${reason} saved opinions fail without overwriting the evidence`, result.state === 'failed' && readFileSync(cache, 'utf8') === saved, result.state);
+  ok('another PR is unaffected', (await second.about(...id, commit)).state === 'approved');
+}
+writeFileSync(cache, JSON.stringify([clear]));
+ok('a repaired opinion can be read immediately', (await second.about(id[0], '3', commit)).state === 'approved');
+for (const [number, model] of [['5', undefined], ['6', '   ']] as const) {
+  const invalid = new SecondReviews(data, async () => ({ model: model as string, answer: { ...all, findings: [] } }));
+  const result = await invalid.about(id[0], number, commit);
+  ok('an unnamed reviewer cannot approve even the first time', result.state === 'failed' && !invalid.list(id[0], number).length, result.state);
+}
 
 // What it means for a merge.
 const good: MergeFacts = { repositoryId: 1, open: true, draft: false, own: true, author: 'owner', title: 't', body: '', labels: [], headSha: commit, state: 'clean', files: ['a.py'], checks: [{ name: 'T', state: 'green' }], objections: [], moved: [] };
@@ -100,7 +157,8 @@ for (const [name, state, more, expected, log] of cases) {
   const done: string[] = [];
   let calls = 0;
   await new Merger({
-    data: folder, approved: () => [{ sourceId: 'made-up/sample', pullRequestId: '1', verdicts: [] }], commit: async () => commit, facts: async () => ({ ...good, ...more }), owner: async () => 'owner',
+    data: folder, reviews: { approved: () => [{ sourceId: 'made-up/sample', pullRequestId: '1', verdicts: [] }], verdicts: () => [] },
+    commit: async () => commit, facts: async () => ({ ...good, ...more }), owner: async () => 'owner',
     second: async () => (calls++, state), ready: async () => void done.push('ready'), merge: async () => void done.push('merge'),
   }).round();
   const said = readFileSync(join(folder, 'logs', 'merges.log'), 'utf8');

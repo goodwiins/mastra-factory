@@ -162,17 +162,28 @@ async function newest(folder: string, known: Map<string, string>, fresh: Map<str
   }
   if (!both.length) return wanted;
   const ids = [...new Set(both.flatMap(([, mine, theirs]) => [mine, theirs]))];
-  const dates = new Map<string, number>();
+  const tips = new Map<string, { date: number; parents: string[] }>();
   for (let i = 0; i < ids.length; i += 1000) {
-    const rows = (await git('--git-dir', folder, 'log', '--no-walk=unsorted', '--format=%H %ct', ...ids.slice(i, i + 1000))).split('\n').filter(Boolean);
-    for (const row of rows) dates.set(row.split(' ')[0]!, Number(row.split(' ')[1]));
+    const rows = (await git('--git-dir', folder, 'log', '--no-walk=unsorted', '--format=%H %ct %P', ...ids.slice(i, i + 1000))).split('\n').filter(Boolean);
+    for (const row of rows) {
+      const [id, date, ...parents] = row.split(' ');
+      tips.set(id, { date: Number(date), parents });
+    }
   }
   for (const [branch, mine, theirs] of both) {
-    if (dates.get(mine)! > dates.get(theirs)!) {
-      const behind = await git('--git-dir', folder, 'merge-base', '--is-ancestor', mine, theirs).then(() => true, () => false);
-      if (!behind) continue;
+    // A descendant always wins, even with equal or reversed clocks. For divergent
+    // histories keep the newer timestamp, preferring the download on a tie.
+    const local = tips.get(mine)!, remote = tips.get(theirs)!;
+    if (local.parents.includes(theirs)) continue;
+    if (remote.parents.includes(mine)) {
+      wanted.set(branch, theirs);
+      continue;
     }
-    wanted.set(branch, theirs);
+    const [preferred, other] = local.date > remote.date ? [mine, theirs] : [theirs, mine];
+    const behind = await git('--git-dir', folder, 'merge-base', '--is-ancestor', preferred, other).then(
+      () => true, error => { if (error.code === 1) return false; throw error; },
+    );
+    wanted.set(branch, behind ? other : preferred);
   }
   return wanted;
 }

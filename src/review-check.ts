@@ -3,7 +3,7 @@
  * service and review tool do the work here. Everything else is made up: the project, the card, the
  * pull request and GitHub's answers. No agent, no Git, no network, no real data. Git: review-git-check.ts.
  */
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { mock } from 'node:test';
 import { join } from 'node:path';
@@ -20,6 +20,9 @@ import { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/bas
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 
 import { LocalReviews, MOST_REVIEWS, pickOpen, ReviewBoardEngine } from './mastra/review.js';
+import { Merger } from './mastra/merge.js';
+import { closedForReplacement } from './mastra/github.js';
+import { SweFactory } from './mastra/swe-factory.js';
 
 let bad = 0;
 const ok = (name: string, good: unknown, detail: unknown = '') => {
@@ -38,16 +41,18 @@ const row = (number: number, branch: string, sha: string, more: object = {}) => 
 let rows: any[] = [], asked = 0, down = 0;
 const lookups: string[] = [];
 let duringLookup: ((branch: string) => Promise<void>) | undefined;
-const find = async (github: string, branch: string) => {
+const find = async (github: string, branch: string, base: string) => {
   asked++;
   lookups.push(branch);
   await duringLookup?.(branch);
   if (down-- > 0) throw new Error('GitHub did not answer.');
-  return github === GITHUB ? pickOpen(rows, branch) : undefined;
+  return github === GITHUB ? pickOpen(rows, branch, base) : undefined;
 };
 /** What the reviewer's copies can load, by pull request, and what is not on this Mac. */
 const lent = new Map<number, string>(), missing = new Set<string>([third]);
+let duringLend: (() => Promise<void>) | undefined;
 const lend = async (_project: string, { number, headSha }: { number: number; headSha: string }) => {
+  await duringLend?.();
   if (missing.has(headSha)) throw new Error('The commit is not on this Mac.');
   lent.set(number, headSha);
 };
@@ -68,8 +73,16 @@ const link = await control.projectRepositories.link({ orgId, connectionId: conne
 
 const boards = createBoardRegistry();
 let working = false;
-const context = { runs: { inFlight: async () => working, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
-const engine = new ReviewBoardEngine(context, { lend, projectOf: async () => ({ name: 'sample', github: GITHUB }), find, wait: 1 });
+let duringRunCheck: (() => Promise<void>) | undefined;
+const inFlight = async () => { await duringRunCheck?.(); return working; };
+const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
+const integration = new SweFactory({ data, folders: [{ name: 'sample', github: GITHUB, base: 'develop', path: data }] });
+integration.routes({ storage: { sourceControl: control } } as never);
+let previous: object | null = null;
+const engine = new ReviewBoardEngine(context, { lend, projectOf: id => integration.reviewProject(id),
+  closed: (github, number, replacement) => closedForReplacement(github, number, replacement,
+    async (source, path) => source === GITHUB && path === 'pulls/41' ? previous : null),
+  find, wait: 1 });
 const plain = new DispatcherBoardEngine(context);
 
 const reviews = new LocalReviews(data);
@@ -84,12 +97,12 @@ const versionControl = new Proxy({
 let count = 0;
 /** A chat that works on the card in a phase, as Mastra starts one. */
 const start = async (cardId: string, role: string, branch: string) => {
-  const sessionId = `session-${++count}`;
-  await control.sessions.create({ sessionId, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
+  const kickoffKey = `session-${++count}`;
+  const { sessionId } = await control.sessions.create({ sessionId: kickoffKey, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
   const card = (await cards.get({ orgId, id: cardId }))!;
   const { binding } = await cards.prepareRunStart({
     orgId, userId, factoryProjectId, role, workItem: { id: cardId, input: { title: card.title } },
-    session: { sessionId, branch, threadId: sessionId }, resourceId: sessionId, kickoffKey: sessionId, kickoffMessage: null,
+    session: { sessionId, branch, threadId: sessionId }, resourceId: sessionId, kickoffKey, kickoffMessage: null,
   });
   await cards.markPendingStart(binding.id, 'sent');
   return { sessionId, binding };
@@ -394,6 +407,134 @@ await report(card.id, builder, 'review', { reason: 'After the owner.' });
 answer = await review(card.id, 'request-changes', 'Verdict: request changes\n\nOnce more.');
 ok('and the count starts again after that', answer === 'moved' && (await at(card.id)).stages[0] === 'execute', answer);
 ok('still nothing was written to GitHub', published.length === 0, published);
+
+const target = await newCard('Two bases', 'factory/two-bases');
+const release = row(40, 'factory/two-bases', first, { base: { ref: 'release', repo: { id: 11 } } });
+const main = row(41, 'factory/two-bases', first);
+rows = [release];
+await report(target.id, target, 'review', { reason: 'PR for main.' });
+ok('a PR against another base is not lent or attached', !lent.has(40) && (await at(target.id)).stages[0] === 'execute');
+rows = [release, main];
+await engine.retry();
+ok('recovery chooses the session base even if it is listed second', (await at(target.id)).metadata?.openPullRequestNumber === 41 && lent.has(41));
+ok('two matching PRs are ambiguous', !pickOpen([main, { ...main, number: 42 }], 'factory/two-bases', 'main'));
+
+const recorded = await newCard('Session PR', 'factory/recorded');
+await control.sessionRepositories.upsert({ sessionId: recorded.sessionId, projectRepositoryId: link.id, branch: 'factory/recorded', changeRequestId: '45' });
+rows = [row(46, 'factory/recorded', first)];
+ok('a different PR on the same branch cannot replace the publishing session’s PR',
+  (await human(recorded.id, 'pr-review')).status === 'rejected' && !lent.has(46));
+await human(target.id, 'execute');
+rows = [row(44, 'factory/two-bases', second)];
+previous = { ...main, state: 'closed', merged: false, merged_at: null };
+ok('an unrecorded replacement stays out of Review', (await human(target.id, 'pr-review')).status === 'rejected' && !lent.has(44));
+await control.sessionRepositories.upsert({ sessionId: target.sessionId, projectRepositoryId: link.id, branch: 'factory/two-bases', changeRequestId: '44' });
+for (previous of [null, main, { ...main, state: 'closed', merged: true }, { ...release, number: 41, state: 'closed', merged: false, merged_at: null }]) {
+  ok('a missing, open, merged or retargeted selection cannot be displaced', (await human(target.id, 'pr-review')).status === 'rejected' && !lent.has(44));
+}
+previous = { ...main, state: 'closed', merged: false, merged_at: null };
+ok('a confirmed closure lets the publishing session replace its own PR',
+  (await human(target.id, 'pr-review')).status === 'accepted' && lent.has(44) && (await at(target.id)).metadata?.openPullRequestNumber === 44);
+
+// One card can have two sessions with separate open PRs. Listing order is not a choice.
+const multi = await newCard('Two branches', 'factory/first');
+await start(multi.id, 'plan', 'factory/selected');
+rows = [row(42, 'factory/first', first), row(43, 'factory/selected', first)];
+ok('two candidate PRs wait for a selection', (await human(multi.id, 'pr-review')).status === 'rejected' && !lent.has(42));
+for (const number of [42, 43]) {
+  await cards.attachSource({
+    orgId, id: multi.id, expectedRevision: (await at(multi.id)).revision,
+    source: { integrationId: 'github', type: 'pull-request', externalId: `github:11:pull-request:${number}`, url: rows[number - 42].html_url },
+    metadata: { githubRepositoryId: 11, githubPullRequestNumber: number, state: 'open', headBranch: rows[number - 42].head.ref },
+    cardMetadata: metadata => ({ ...metadata, openPullRequestNumber: number }),
+  });
+}
+const select = async (number: number) => {
+  await cards.update({ orgId, id: multi.id, userId, expectedRevision: (await at(multi.id)).revision, patch: { metadata: { openPullRequestNumber: number } } });
+};
+for (const where of ['lookup', 'lend']) {
+  if (where === 'lookup') duringLookup = async () => { duringLookup = undefined; await select(42); };
+  else duringLend = async () => { duringLend = undefined; await select(42); };
+  const switched = await human(multi.id, 'pr-review');
+  ok(`an owner switch during ${where} survives an already attached source`, switched.status === 'rejected' &&
+    (await at(multi.id)).metadata?.openPullRequestNumber === 42 && (where === 'lend' || !lent.has(43)), switched);
+  duringLookup = duringLend = undefined;
+  if (switched.status === 'accepted') await human(multi.id, 'execute');
+  await select(43);
+}
+const selection = await human(multi.id, 'pr-review');
+ok('the explicit working PR wins over the first session', selection.status === 'accepted' && lent.has(43) && !lent.has(42) &&
+  (await at(multi.id)).metadata?.openPullRequestNumber === 43, selection);
+const reviewer = await start(multi.id, 'review', 'factory/pr-43');
+const shared = [{ state: 'approved', at: new Date().toISOString(), commitId: first }];
+await report(multi.id, reviewer, 'approve', { reason: 'Approved PR 43.', headSha: first });
+ok('a shared SHA does not share approval with another attached PR',
+  await engine.approved('github:11:pull-request:43', shared) === first && !(await engine.approved('github:11:pull-request:42', shared)));
+const current = await at(multi.id);
+const records = current.metadata?.outcomeRecords as Record<string, object>;
+for (const mismatch of [{ changeRequestNumber: 42 }, { headSha: second }]) {
+  const outcomeRecords = { ...records, 'pr-review': { ...records['pr-review'], ...mismatch } };
+  await cards.update({ orgId, id: multi.id, userId, expectedRevision: (await at(multi.id)).revision, patch: { metadata: { outcomeRecords } } });
+  ok('the recorded approval must cover this PR and head', !(await engine.approved('github:11:pull-request:43', shared)), mismatch);
+}
+
+// Re-enter Review at precisely the instant of approval. The earlier visit cannot count.
+rows = [row(7, BRANCH, second)];
+await human(card.id, 'pr-review');
+mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+try {
+  await review(card.id, 'approve', 'Good.');
+  ok('a new approval counts before a move', (await mergeable()) === second);
+  const left = await human(card.id, 'execute'), back = await human(card.id, 'pr-review');
+  ok('a round trip in the approval millisecond requires another review',
+    left.status === 'accepted' && back.status === 'accepted' && !(await mergeable()));
+} finally {
+  mock.timers.reset();
+}
+
+// Approval can change during any of the asynchronous parts of a merge round.
+await new Promise(done => setTimeout(done, 110));
+writeFileSync(join(data, 'merge.json'), '{"mode":"on"}');
+for (const point of ['facts', 'second', 'active run', 'board read', 'unchanged']) {
+  await review(card.id, 'approve', 'Good.');
+  ok(`approved at the start of the round (${point})`, (await mergeable()) === second);
+  const act: string[] = [];
+  let reads = 0;
+  const revoke = () => reviews.create({ sourceId: GITHUB, pullRequestId: '7', event: 'request-changes', commitId: second, body: 'Stop.' } as never);
+  await new Merger({
+    data, reviews,
+    commit: async (id, recorded) => {
+      const approved = await engine.approved(id, recorded);
+      if (++reads === 2 && point === 'board read') revoke();
+      return approved;
+    },
+    facts: async () => {
+      if (point === 'facts') revoke();
+      return { repositoryId: 11, open: true, own: true, draft: point === 'second', author: 'owner', title: 'OK', body: '', labels: [],
+        headSha: second, state: 'clean', files: ['a.ts'], checks: [{ name: 'test', state: 'green' }], objections: [], moved: [] };
+    },
+    owner: async () => 'owner',
+    second: async () => {
+      if (point === 'second') revoke();
+      if (point === 'active run') working = true;
+      return { state: 'approved' } as never;
+    },
+    ready: async () => void act.push('ready'), merge: async () => void act.push('merge'),
+  }).round();
+  working = false;
+  ok(`only an unchanged approval reaches GitHub (${point})`, act.join() === (point === 'unchanged' ? 'merge' : ''), act);
+}
+
+duringRunCheck = async () => {
+  duringRunCheck = undefined;
+  ok('the owner intervened during the last active-run check', (await human(card.id, 'execute')).status === 'accepted');
+};
+ok('the earlier board read no longer counts', !(await mergeable()));
+
+for (const damaged of ['[', '{}', '[null]', '[{"state":"approved"}]']) {
+  writeFileSync(join(data, 'reviews', 'made-up__sample-8.json'), damaged);
+  ok('one damaged review does not hide healthy PRs', reviews.approved().map(one => one.pullRequestId).join() === '7');
+}
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

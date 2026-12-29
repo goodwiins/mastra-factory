@@ -71,6 +71,8 @@ With `./merge.sh on`, the server marks an approved pull request ready and squash
 
 The second review runs unless `./merge.sh` says off, also in a trial. When a reviewer here approves, Codex first reads the same commit in a throw-away copy that it cannot change. Problems it finds go to the reviewer, who checks them and sends the real ones back to **Building**. When the reviewer approves all the same, or Codex does not work, the merge waits for you. The changed code goes to OpenAI and counts toward your Codex limits. The answers are in `.data/second-reviews`. See `src/mastra/second.ts` and `src/mastra/codex.ts`.
 
+Changing the setting with `./merge.sh` stops the current round before it starts another review or sends another GitHub action. A trial cannot turn into a real merge mid-round. Commands already sent can finish. Run `./idle.sh` to see any second reviews still working in the background before restarting.
+
 **Questions have a time limit.** When you do not answer an Allow or Deny question within 55 minutes, the action is refused and the question closes. The agent stops and says in the chat what waits for you. Send a message there to go on: you are then asked again.
 
 **A chat stays at work until the work in its background ends too.** With the `-my-mac` models an agent can start other agents or long commands and end its answer before they are done. The chat then goes on by itself, and can still ask you something. Press Stop to end it earlier.

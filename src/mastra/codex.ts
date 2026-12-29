@@ -10,7 +10,7 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 
-import { ANSWER, prompt, type Change } from './second.js';
+import { ANSWER, prompt, ReviewOff, type Change } from './second.js';
 
 const LONGEST = 25 * 60_000;
 const PREFIX = 'second-review-';
@@ -83,7 +83,8 @@ function run(command: string, args: string[], { cwd, input = '', timeout = 60_00
   });
 }
 
-export async function codex(change: Change): Promise<{ model: string; answer: unknown }> {
+export async function codex(change: Change, enabled: () => boolean): Promise<{ model: string; answer: unknown }> {
+  if (!enabled()) throw new ReviewOff();
   prepare();
   const folder = realpathSync(mkdtempSync(join(tmpdir(), PREFIX)));
   folders.add(folder);
@@ -111,6 +112,8 @@ export async function codex(change: Change): Promise<{ model: string; answer: un
       // The change may bring such a file. It is material to review, never an instruction.
       'project_doc_max_bytes=0',
     ].flatMap(setting => ['-c', setting]);
+    // Both GitHub and the local checkout take time. Recheck just before starting the paid command.
+    if (!enabled()) throw new ReviewOff();
     const { good, start, end } = await run(
       'codex',
       // A service or hook that hangs once held up such a review for 20 minutes.

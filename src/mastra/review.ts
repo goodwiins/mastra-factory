@@ -8,13 +8,16 @@
  *
  * The verdict stays on this Mac: on the card, and in the data folder. GitHub is only read.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { DispatcherBoardEngine } from '@mastra/factory';
 import type { FactoryBoardEngineContext, FactoryTransitionRequest, FactoryTransitionResult } from '@mastra/factory';
-import { pullRequestReviewPhase, pullRequestSources } from '@mastra/factory/boards';
-import { reportedPhaseOutcome } from '@mastra/factory/boards/phase-outcomes';
+import {
+  CHANGE_REQUEST_AUTHOR_METADATA_KEY, isOpenPullRequestSource, pullRequestReviewPhase, pullRequestSourceNumber,
+  pullRequestSources, reviewedPullRequest, sourceExternalId,
+} from '@mastra/factory/boards';
+import { reportedPhaseOutcome, storedOutcomeRecords } from '@mastra/factory/boards/phase-outcomes';
 import { applyPhaseOutcome } from '@mastra/factory/rules/phase-outcome-move';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { FactoryIntegration } from '@mastra/factory/integrations/base';
@@ -22,7 +25,7 @@ import type { WorkItemsStorage } from '@mastra/factory/storage/domains/work-item
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Card = NonNullable<Awaited<ReturnType<WorkItemsStorage['get']>>>;
-type Project = { name: string; github?: string };
+type Project = { name: string; github?: string; base: string; branch: string; changeRequestId?: string | null };
 type Match = { name: string; pull: OpenPullRequest };
 type Binding = Awaited<ReturnType<WorkItemsStorage['listActiveRunBindings']>>[number];
 export type OpenPullRequest = {
@@ -44,7 +47,9 @@ export type ReviewOptions = {
   /** The project a chat works on. */
   projectOf: (sessionId: string) => Promise<Project | undefined>;
   /** The open pull request of exactly this branch of this repository. */
-  find: (github: string, branch: string) => Promise<OpenPullRequest | undefined>;
+  find: (github: string, branch: string, base: string) => Promise<OpenPullRequest | undefined>;
+  /** True only if GitHub confirms the previous PR was closed without merging. */
+  closed: (github: string, number: number, replacement: OpenPullRequest) => Promise<boolean>;
   /** For tests: the wait between tries. */
   wait?: number;
 };
@@ -55,10 +60,14 @@ const TRIES = 3;
 const RETRY_WORKERS = 3;
 /** Mastra hands at most this much of a review to the builder. */
 const LONGEST = 19_000;
+const pullId = (pull: OpenPullRequest) => `github:${pull.repositoryId}:pull-request:${pull.number}`;
 
 /** The open pull request from exactly this branch, out of GitHub's list. One from a fork does not count. */
-export function pickOpen(rows: Record<string, any>[], branch: string): OpenPullRequest | undefined {
-  const raw = rows.find(({ state, head, base }) => state === 'open' && head.ref === branch && head.repo?.id === base.repo.id);
+export function pickOpen(rows: Record<string, any>[], branch: string, target: string): OpenPullRequest | undefined {
+  const matches = rows.filter(({ state, head, base }) =>
+    state === 'open' && head.ref === branch && base.ref === target && head.repo?.id === base.repo.id);
+  if (matches.length !== 1) return undefined;
+  const raw = matches[0];
   return raw && {
     repositoryId: raw.base.repo.id,
     number: raw.number,
@@ -157,21 +166,31 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
    * reported counts, and only for the commit that the reviewer's copy was given.
    */
   async approved(externalId: string, verdicts: Verdict[]) {
-    const card = await this.#cards.getBySource({ integrationId: 'github', type: 'pull-request', externalId });
+    const source = { integrationId: 'github', type: 'pull-request', externalId } as const;
+    const card = await this.#cards.getBySource(source);
     const stage = card?.stages[0];
     if (!card?.board || !stage || !this.#runs) return undefined;
     const { orgId, factoryProjectId, id: workItemId } = card;
     const board = (await toBoardSource(this.#boards).load(card)).get(card.board);
-    const records = card.metadata?.outcomeRecords as Record<string, { outcome?: string; at?: string }> | undefined;
-    const record = records?.[stage];
-    if (!board || pullRequestReviewPhase(board) !== stage || record?.outcome !== 'approve') return undefined;
+    const record = storedOutcomeRecords(card.metadata)[stage];
+    if (!board || pullRequestReviewPhase(board) !== stage || record?.outcome !== 'approve' || !record.at) return undefined;
+    // Multiple PRs can share both a card and a commit. Only the selected PR was reviewed.
+    const selected = reviewedPullRequest(card);
+    if (selected ? sourceExternalId(selected) !== externalId : card.externalSource?.externalId !== externalId) return undefined;
+    const number = Number(externalId.split(':').at(-1));
+    if (card.metadata?.openPullRequestNumber != null && card.metadata.openPullRequestNumber !== number) return undefined;
+    if (record.changeRequestNumber !== undefined && record.changeRequestNumber !== number) return undefined;
+    if (tiedWithPreviousVisit(card, stage, record.at)) return undefined;
     const entered = Date.parse(card.stageHistory.filter(one => one.stage === stage).at(-1)?.enteredAt ?? '');
-    const reported = Date.parse(record.at ?? '');
+    const reported = Date.parse(record.at);
     const verdict = verdicts.filter(({ at }) => Date.parse(at) <= reported).at(-1);
     if (verdict?.state !== 'approved' || !(Date.parse(verdict.at) >= entered)) return undefined;
     if (verdicts.some(({ state, at }) => state === 'changes-requested' && !(Date.parse(at) <= reported))) return undefined;
     if (!verdict.commitId || verdict.commitId !== card.metadata?.pullRequestHeadSha) return undefined;
-    return (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) ? undefined : verdict.commitId;
+    if (record.headSha && record.headSha.toLowerCase() !== verdict.commitId) return undefined;
+    if (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) return undefined;
+    const current = await this.#cards.getBySource(source);
+    return current?.id === card.id && current.revision === card.revision ? verdict.commitId : undefined;
   }
 
   async #recover(binding: Binding) {
@@ -224,6 +243,8 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
           throw new Error('Waiting for the open pull request to appear.');
         }
         const { name, pull } = found;
+        const current = await this.#cards.get({ orgId: card.orgId, id: card.id });
+        if (current?.revision !== card.revision) return 'The card changed while looking for the pull request.';
         await this.#options.lend(name, pull);
         const revision = await this.#attach(card, pull);
         return {
@@ -248,16 +269,36 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
 
   /** The open pull request from a branch that this card's own chats work on. Another branch or a fork never counts. */
   async #find(card: Card) {
+    const pointer = card.metadata?.openPullRequestNumber;
+    const linked = typeof pointer === 'number' ? pullRequestSources(card).filter(source => pullRequestSourceNumber(source) === pointer) : [];
+    if (linked.length > 1) return undefined;
+    const selected = typeof pointer === 'number' && (!linked[0] || isOpenPullRequestSource(linked[0]));
+    const author = card.metadata?.[CHANGE_REQUEST_AUTHOR_METADATA_KEY];
     const seen = new Set<string>();
-    for (const { sessionId, branch } of Object.values(card.sessions)) {
+    let match: Match | undefined;
+    for (const [role, { sessionId, branch }] of Object.entries(card.sessions)) {
       if (!branch) continue;
+      if (!selected && typeof author === 'string' && author && role !== author) continue;
+      if (selected && linked[0]?.metadata?.headBranch && linked[0].metadata.headBranch !== branch) continue;
       const project = await this.#options.projectOf(sessionId);
-      if (!project?.github || seen.has(`${project.github} ${branch}`)) continue;
-      seen.add(`${project.github} ${branch}`);
-      const pull = await this.#options.find(project.github, branch);
-      if (pull) return { name: project.name, pull };
+      if (!project?.github || !project.base || project.branch !== branch) continue;
+      const key = `${project.github} ${branch} ${project.base} ${project.changeRequestId ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pull = await this.#options.find(project.github, branch, project.base);
+      if (!pull) continue;
+      const recorded = project.changeRequestId;
+      if (selected) {
+        if (linked[0] && sourceExternalId(linked[0]) !== `github:${pull.repositoryId}:pull-request:${pointer}`) continue;
+        // Without webhooks a closed PR stays open on the card. A branch match alone
+        // cannot displace the owner's choice. Check the publisher's record and GitHub.
+        if (pull.number !== pointer && (!linked[0] || recorded !== String(pull.number) ||
+          !(await this.#options.closed(project.github, pointer, pull)))) continue;
+      } else if (recorded && recorded !== String(pull.number)) continue;
+      if (match && pullId(match.pull) !== pullId(pull)) return undefined;
+      match = { name: project.name, pull };
     }
-    return undefined;
+    return match;
   }
 
   /** Writes what a GitHub App's "pull request opened" and "new commits" events would have written. */
@@ -273,7 +314,7 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
       source: {
         integrationId: 'github',
         type: 'pull-request',
-        externalId: `github:${pull.repositoryId}:pull-request:${pull.number}`,
+        externalId: pullId(pull),
         url: pull.url,
       },
       metadata: {
@@ -293,6 +334,8 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     });
     if (!result) throw new Error('The card is gone.');
     const { metadata, revision } = result.item;
+    // An already attached source returns the latest card without testing expectedRevision.
+    if (!result.attached && revision !== card.revision) throw new Error('The card changed while attaching the pull request.');
     if (metadata?.openPullRequestNumber === pull.number && metadata.pullRequestHeadSha === facts.pullRequestHeadSha) return revision;
     // It was attached before: record the new commits.
     const updated = await this.#cards.update({
@@ -327,7 +370,21 @@ export class LocalReviews {
 
   list(pullRequest: PullRequest): Review[] {
     const file = this.#file(pullRequest);
-    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    if (!existsSync(file)) return [];
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(saved) || !saved.every(row => row &&
+      ['approved', 'changes-requested', 'commented'].includes(row.state) &&
+      typeof row.submittedAt === 'string' && Number.isFinite(Date.parse(row.submittedAt)) &&
+      (row.commitId === null || typeof row.commitId === 'string'))) {
+      throw new Error('Invalid review history.');
+    }
+    return saved;
+  }
+
+  verdicts(pullRequest: PullRequest): Verdict[] {
+    return this.list(pullRequest)
+      .filter(({ state }) => state !== 'commented')
+      .map(({ state, commitId, submittedAt }) => ({ state, commitId, at: submittedAt ?? '' }));
   }
 
   /** Each pull request that was approved here at some time, with all its verdicts, oldest first. */
@@ -337,10 +394,13 @@ export class LocalReviews {
       const [, owner, repository, pullRequestId] = /^([A-Za-z0-9-]+)__([A-Za-z0-9._-]+)-([1-9]\d*)\.json$/.exec(file) ?? [];
       if (!owner || !repository || !pullRequestId) return [];
       const sourceId = `${owner}/${repository}`;
-      const verdicts = this.list({ sourceId, pullRequestId })
-        .filter(({ state }) => state !== 'commented')
-        .map(({ state, commitId, submittedAt }): Verdict => ({ state, commitId, at: submittedAt ?? '' }));
-      return verdicts.some(({ state }) => state === 'approved') ? [{ sourceId, pullRequestId, verdicts }] : [];
+      try {
+        const verdicts = this.verdicts({ sourceId, pullRequestId });
+        return verdicts.some(({ state }) => state === 'approved') ? [{ sourceId, pullRequestId, verdicts }] : [];
+      } catch {
+        console.warn(`[review] Cannot read reviews/${file}. This pull request will wait until the file is repaired.`);
+        return [];
+      }
     });
   }
 
@@ -353,7 +413,14 @@ export class LocalReviews {
 
   #add(input: PullRequest, review: Review) {
     mkdirSync(join(this.#data, 'reviews'), { recursive: true });
-    writeFileSync(this.#file(input), JSON.stringify([...this.list(input), review], null, 2), { mode: 0o600 });
+    const file = this.#file(input);
+    const temp = `${file}.new`;
+    try {
+      writeFileSync(temp, JSON.stringify([...this.list(input), review], null, 2), { mode: 0o600 });
+      renameSync(temp, file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
   }
 
   /** `details` is what Mastra keeps on the card and gives to the builder. */
