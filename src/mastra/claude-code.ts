@@ -612,9 +612,10 @@ export class ClaudeCode {
     if (full && !place) return reply.fail('Claude Code found no project folder for this chat.');
     const script = this.#gate.script;
     if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
-    // Two sessions of one card share its copy, but never work in it at the same time.
+    // Two sessions of one card share its copy, but never work in it at the same time. What one left running in the
+    // background counts too, also a command: it can still write files there, and it can be another agent.
     if (place?.main && [...this.#runs.values()].some(other => other.working && other.session !== place.session && other.folders[0] === place.path)) {
-      return reply.fail("Another session of this card is working in the same copy. Wait until it is done, then send the message again.");
+      return reply.fail("Another session of this card is working in the same copy. Wait until it is done. Or open its chat, and answer its question or press Stop while it works. Then send the message again.");
     }
     waiting?.stop();
     // A new message in a chat ends what the chat was doing, including a question that waits for an answer.
