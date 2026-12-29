@@ -51,6 +51,7 @@ The factory and its iPhone link start when you log in, and again after a crash. 
 | To do this | Use this |
 | --- | --- |
 | See the logs | `.data/logs/server.log` and `.data/logs/phone.log`. A log over 10 MB moves to a file that ends in `.1`, and the newest three of those stay |
+| See what the agents did, step by step, and how long it took | `node traces.mjs`. See [Traces](#traces) |
 | See whether a restart is safe | `./idle.sh` |
 | Stop both, and stop starting them at login | `login/uninstall.sh` |
 | Start both, now and at each login | `login/install.sh` |
@@ -145,12 +146,20 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 | `second-reviews` | What Codex said about them |
 | `logs` | `server.log`, `phone.log` and `merges.log` |
 | `backups` | What `./backup.sh` saved. It holds your keys too |
-| `home` | The home folder of the server, so that it does not find your own logins |
+| `home` | The home folder of the server, so that it does not find your own logins. Mastra's settings and the [traces](#traces) are in it, under `Library/Application Support/mastracode` |
 | `claude` | Working files of the `claude` runs. Emptied at each start |
 | `sandboxes`, `locks` | The folder and the lock of each session |
 | `mirrors` | Git copies of your projects that sessions read |
 | `outbox` | What sessions pushed. It is still only on this Mac |
 | `publish` | The server's own copy of the commits that it was asked to publish |
+
+## Traces
+
+A trace is the record of one agent run: its model calls, tools and memory, with their times. `node traces.mjs` lists the newest ones, and `node traces.mjs <start of its name>` shows the steps of one. It reads a copy, so you can use it while the factory works. With the `-my-mac` models the tools that Claude Code uses by itself are not in a trace.
+
+Traces stay on this Mac, in `observability.duckdb` in the folder that the table above names. Do not open that file while the factory runs. It holds what was said in the chats, as plain text, also a password that somebody typed there. `./backup.sh` leaves it out.
+
+The file grows fast, often by more than 10 MB for one run. Traces older than 14 days are removed only when the factory starts. To turn traces off, set `localTracing` to `false` in `settings.json` in the same folder, and restart the factory.
 
 ## Environment files
 
