@@ -6,7 +6,7 @@
  * used: a card has one copy, also when it has two sessions. Nothing here forces, downloads or deletes a branch.
  */
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -34,6 +34,13 @@ const works = (folder: string, ...args: string[]) => git(folder, ...args).then((
  * the copy. Another factory on this Mac, such as one for a test, does not know this one's sessions.
  */
 const maker = async (copy: string) => join((await git(copy, 'rev-parse', '--absolute-git-dir')).trim(), 'made-by-factory');
+
+/**
+ * Where a copy lists the sessions that worked in it. A card has one copy, so a second session works in the first
+ * one's. The branch does not always show that: for a review, the copy can be on a commit without a branch.
+ */
+const users = async (copy: string) => join(dirname(await maker(copy)), 'used-by-sessions');
+const lines = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
 
 /** The project's worktrees, the main folder first. */
 async function entries(main: string): Promise<Entry[]> {
@@ -118,6 +125,8 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
       const note = await maker(own);
       if (!existsSync(note)) writeFileSync(note, factory);
     }
+    const list = await users(copy);
+    if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
     await carry(main, copy);
     return copy;
   });
@@ -125,8 +134,9 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
 
 /**
  * Removes the copies of sessions that no longer exist. Git refuses when a file was changed or added. A copy with
- * another worktree inside it is left alone, and so is one that another factory made, or that does not say who made
- * it. The branch always stays. `live` tells whether a session exists, or whether any session has this branch.
+ * another worktree inside it is left alone, and so is one that another factory made, that does not say who made it, or
+ * that another session worked in which still exists. The branch always stays. `live` tells whether a session exists,
+ * or whether any session has this branch.
  */
 export function sweep(project: Source, live: (what: { session: string; branch?: string }) => Promise<boolean>, factory: string): Promise<string[]> {
   const main = realpathSync(project.path);
@@ -144,6 +154,8 @@ export function sweep(project: Source, live: (what: { session: string; branch?: 
         continue;
       }
       if (readFileSync(note, 'utf8') !== factory || (await live({ session, branch }))) continue;
+      const others = await Promise.all(lines(await users(path)).map(other => live({ session: other })));
+      if (others.includes(true)) continue;
       // Git does not look into ignored folders. It would delete a worktree that an agent made in there, with unsaved files.
       if (all.some(other => other.path.startsWith(path + sep) && existsSync(other.path))) continue;
       // A commit that no branch holds would be lost with the folder.
