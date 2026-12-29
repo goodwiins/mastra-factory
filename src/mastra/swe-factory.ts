@@ -15,7 +15,7 @@ import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/int
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
-import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
+import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
@@ -194,8 +194,9 @@ export class SweFactory implements FactoryIntegration {
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
       lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
-      projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
+      projectOf: sessionId => this.reviewProject(sessionId),
       find: openPullRequest,
+      closed: closedForReplacement,
     });
     const merger = new Merger({
       data: this.#data,
@@ -236,16 +237,14 @@ export class SweFactory implements FactoryIntegration {
         execute: async ({ title, body }, context: any) => {
           const sessionId = context?.requestContext?.get('controller')?.sessionId;
           const call = context?.agent?.toolCallId ?? context?.toolCallId;
-          const session = sessionId && (await this.#control.sessions.getBySessionId(sessionId));
-          if (!session?.projectRepositoryId || !call) throw new Error('This chat has no repository, so nothing can be published.');
-          const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
-          const repository = linked && (await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId }));
-          const project = this.projects().find(({ name }) => name === repository?.externalId);
+          const current = sessionId && (await this.#sessionProject(sessionId));
+          if (!current || !call) throw new Error('This chat has no repository, so nothing can be published.');
+          const { session, project } = current;
           if (!project) throw new Error('This server no longer has this project.');
           return this.#publisher.ask({
             key: `${session.id}:${call}`,
             sessionId: session.id,
-            project: { ...project, base: session.baseBranch ?? project.base },
+            project,
             branch: session.branch,
             title,
             body,
@@ -282,6 +281,25 @@ export class SweFactory implements FactoryIntegration {
     await tick();
   }
 
+  /** Publishing and review must agree on the primary repository and target branch. */
+  async #sessionProject(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.projectRepositoryId) return;
+    const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
+    const repository = linked && await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId });
+    const project = this.projects().find(({ name }) => name === repository?.externalId);
+    return { session, project: project && { ...project, base: session.baseBranch || project.base } };
+  }
+
+  async reviewProject(sessionId: string) {
+    const current = await this.#sessionProject(sessionId);
+    if (!current?.project) return;
+    const { session, project } = current;
+    const pushed = await this.#control.sessionRepositories.listBySession({ sessionId });
+    const recorded = pushed.find(row => row.projectRepositoryId === session.projectRepositoryId && row.branch === session.branch);
+    return { ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId };
+  }
+
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
   async projectsOf(sessionId: string): Promise<Profile[]> {
     const session = await this.#control.sessions.getBySessionId(sessionId);
@@ -290,12 +308,12 @@ export class SweFactory implements FactoryIntegration {
     const links = await this.#control.projectRepositories.listByProject({ orgId, factoryProjectId });
     const own = links.filter(({ id }) => id === projectRepositoryId);
     const found: Profile[] = [];
-    for (const { id, repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
+    for (const { repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
       const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
       const project = this.projects().find(({ name }) => name === repository?.externalId);
       // Never go on in another project's folder when the chat's own one is not here.
       if (!project && !found.length) return [];
-      if (project) found.push(id === projectRepositoryId ? { ...project, base: session.baseBranch || project.base } : project);
+      if (project) found.push(project);
     }
     return found;
   }

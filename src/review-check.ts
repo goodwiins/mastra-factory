@@ -21,6 +21,8 @@ import { LibSQLFactoryStorage } from '@mastra/libsql';
 
 import { LocalReviews, MOST_REVIEWS, pickOpen, ReviewBoardEngine } from './mastra/review.js';
 import { Merger } from './mastra/merge.js';
+import { closedForReplacement } from './mastra/github.js';
+import { SweFactory } from './mastra/swe-factory.js';
 
 let bad = 0;
 const ok = (name: string, good: unknown, detail: unknown = '') => {
@@ -48,7 +50,9 @@ const find = async (github: string, branch: string, base: string) => {
 };
 /** What the reviewer's copies can load, by pull request, and what is not on this Mac. */
 const lent = new Map<number, string>(), missing = new Set<string>([third]);
+let duringLend: (() => Promise<void>) | undefined;
 const lend = async (_project: string, { number, headSha }: { number: number; headSha: string }) => {
+  await duringLend?.();
   if (missing.has(headSha)) throw new Error('The commit is not on this Mac.');
   lent.set(number, headSha);
 };
@@ -72,8 +76,13 @@ let working = false;
 let duringRunCheck: (() => Promise<void>) | undefined;
 const inFlight = async () => { await duringRunCheck?.(); return working; };
 const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
-const project = async (id: string) => ({ name: 'sample', github: GITHUB, base: (await control.sessions.getBySessionId(id))!.baseBranch });
-const engine = new ReviewBoardEngine(context, { lend, projectOf: project, find, wait: 1 });
+const integration = new SweFactory({ data, folders: [{ name: 'sample', github: GITHUB, base: 'develop', path: data }] });
+integration.routes({ storage: { sourceControl: control } } as never);
+let previous: object | null = null;
+const engine = new ReviewBoardEngine(context, { lend, projectOf: id => integration.reviewProject(id),
+  closed: (github, number, replacement) => closedForReplacement(github, number, replacement,
+    async (source, path) => source === GITHUB && path === 'pulls/41' ? previous : null),
+  find, wait: 1 });
 const plain = new DispatcherBoardEngine(context);
 
 const reviews = new LocalReviews(data);
@@ -410,6 +419,23 @@ await engine.retry();
 ok('recovery chooses the session base even if it is listed second', (await at(target.id)).metadata?.openPullRequestNumber === 41 && lent.has(41));
 ok('two matching PRs are ambiguous', !pickOpen([main, { ...main, number: 42 }], 'factory/two-bases', 'main'));
 
+const recorded = await newCard('Session PR', 'factory/recorded');
+await control.sessionRepositories.upsert({ sessionId: recorded.sessionId, projectRepositoryId: link.id, branch: 'factory/recorded', changeRequestId: '45' });
+rows = [row(46, 'factory/recorded', first)];
+ok('a different PR on the same branch cannot replace the publishing session’s PR',
+  (await human(recorded.id, 'pr-review')).status === 'rejected' && !lent.has(46));
+await human(target.id, 'execute');
+rows = [row(44, 'factory/two-bases', second)];
+previous = { ...main, state: 'closed', merged: false, merged_at: null };
+ok('an unrecorded replacement stays out of Review', (await human(target.id, 'pr-review')).status === 'rejected' && !lent.has(44));
+await control.sessionRepositories.upsert({ sessionId: target.sessionId, projectRepositoryId: link.id, branch: 'factory/two-bases', changeRequestId: '44' });
+for (previous of [null, main, { ...main, state: 'closed', merged: true }, { ...release, number: 41, state: 'closed', merged: false, merged_at: null }]) {
+  ok('a missing, open, merged or retargeted selection cannot be displaced', (await human(target.id, 'pr-review')).status === 'rejected' && !lent.has(44));
+}
+previous = { ...main, state: 'closed', merged: false, merged_at: null };
+ok('a confirmed closure lets the publishing session replace its own PR',
+  (await human(target.id, 'pr-review')).status === 'accepted' && lent.has(44) && (await at(target.id)).metadata?.openPullRequestNumber === 44);
+
 // One card can have two sessions with separate open PRs. Listing order is not a choice.
 const multi = await newCard('Two branches', 'factory/first');
 await start(multi.id, 'plan', 'factory/selected');
@@ -422,6 +448,19 @@ for (const number of [42, 43]) {
     metadata: { githubRepositoryId: 11, githubPullRequestNumber: number, state: 'open', headBranch: rows[number - 42].head.ref },
     cardMetadata: metadata => ({ ...metadata, openPullRequestNumber: number }),
   });
+}
+const select = async (number: number) => {
+  await cards.update({ orgId, id: multi.id, userId, expectedRevision: (await at(multi.id)).revision, patch: { metadata: { openPullRequestNumber: number } } });
+};
+for (const where of ['lookup', 'lend']) {
+  if (where === 'lookup') duringLookup = async () => { duringLookup = undefined; await select(42); };
+  else duringLend = async () => { duringLend = undefined; await select(42); };
+  const switched = await human(multi.id, 'pr-review');
+  ok(`an owner switch during ${where} survives an already attached source`, switched.status === 'rejected' &&
+    (await at(multi.id)).metadata?.openPullRequestNumber === 42 && (where === 'lend' || !lent.has(43)), switched);
+  duringLookup = duringLend = undefined;
+  if (switched.status === 'accepted') await human(multi.id, 'execute');
+  await select(43);
 }
 const selection = await human(multi.id, 'pr-review');
 ok('the explicit working PR wins over the first session', selection.status === 'accepted' && lent.has(43) && !lent.has(42) &&

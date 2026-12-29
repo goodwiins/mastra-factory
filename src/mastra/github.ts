@@ -92,6 +92,14 @@ export async function openPullRequest(sourceId: string, branch: string, base: st
   return nextCursor ? undefined : pickOpen(rows, branch, base);
 }
 
+/** A missing PR, a merged PR, or a different branch is no evidence for replacing the card's selection. */
+export async function closedForReplacement(sourceId: string, number: number, replacement: OpenPullRequest, get = read) {
+  const old = await get(sourceId, `pulls/${number}`);
+  return old?.number === number && old.state === 'closed' && old.merged === false && old.merged_at === null &&
+    old.head?.repo?.id === replacement.repositoryId && old.base?.repo?.id === replacement.repositoryId &&
+    old.head.ref === replacement.headBranch && old.base.ref === replacement.baseBranch;
+}
+
 let login: Promise<string> | undefined;
 /** The owner's name on GitHub. The pull requests of this server's agents carry it. */
 export function ownerLogin() {
