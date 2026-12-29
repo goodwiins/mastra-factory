@@ -68,8 +68,9 @@ The second review runs unless `./merge.sh` says off, also in a trial. When a rev
 2. Run `./idle.sh` until it says "A restart loses nothing." It lists the agents that work and the questions that wait, and ends with 0 only when there are none. When it says that its list is not complete, look at the board too.
 3. Run `login/uninstall.sh`.
 4. Run `./backup.sh`. Keep a copy of the files that you replace, then copy the new files.
-5. In built mode, run `./build.sh`.
-6. Run `login/install.sh`, or `MODE=built login/install.sh` for built mode.
+5. When `pnpm-lock.yaml` or `patches` is among them, run `pnpm install --frozen-lockfile`. Without it, the factory starts with the old packages and does not say so.
+6. In built mode, run `./build.sh`.
+7. Run `login/install.sh`, or `MODE=built login/install.sh` for built mode.
 
 In built mode a change does nothing until you run `./build.sh` and restart. `hooks/gate.mjs` and `phone.mjs` are not part of a build. A change in `hooks/gate.mjs` counts at once in both modes. To go back to an older build, write its folder name from `dist` into `dist/current` and restart.
 
@@ -171,6 +172,8 @@ Run these in a copy of this folder before you install a change:
 The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it.
 
 The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
+
+`patches` holds changes to Mastra's own code, which `pnpm install` applies. The one for `@mastra/factory` lets a chat start side sessions when its repository is no longer in the factory's environment, and finds a model that is named without its provider. It is for one version only. When you upgrade, make it again for the new version, or remove it when `npm run checks -- side-session` passes without it.
 
 ## Scripts
 
