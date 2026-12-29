@@ -37,6 +37,7 @@ const SPECIAL = {
   claude: { needs: 'your real `claude` and its login, and uses your plan. It only prints what happened, so read the answers yourself', unjudged: true },
   full: { needs: 'your real `claude` with your own settings, and uses your plan' },
   lock: { needs: 'you to start it: from inside the lock it tries to reach the keychain, Finder, launchctl and the internet, and each try must be blocked', usual: lockFolders },
+  start: { needs: 'a few minutes and a copy of this folder without `.data`, such as a worktree: it starts a whole factory of its own, first in watch mode and then from a build' },
   gate: { note: 'without arguments it runs the parts with a stand-in for `claude`. `gate all` runs every part, with your real `claude` and your plan', usual: () => FREE },
 };
 

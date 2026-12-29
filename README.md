@@ -189,12 +189,15 @@ Run these in a copy of this folder before you install a change:
 | Command | What it does |
 | --- | --- |
 | `npm run check` | Checks the types. |
-| `npm run checks` | Builds every `src/*-check.ts` into `checks/`, then runs all that need nothing else. |
+| `npm run checks` | Builds every `src/*-check.ts` into `checks/`, then runs all that need nothing else, a few at a time. |
 | `npm run checks -- risk` | Builds, then runs one by its name. |
+| `npm run checks -- risk,phone` | Builds, then runs these together. |
 | `npm run checks -- list` | Shows the names, and what some of them need. |
 | `npm run checks:build` | Builds only. |
 
-The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it.
+The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it. `start` starts a whole factory of its own, first in watch mode and then from a build. It takes minutes, and it needs a copy of this folder without `.data`.
+
+GitHub runs all of them, also `lock` and `start`, on a fresh Mac for each push. See `.github/workflows/checks.yml`. Only `claude`, `full` and `gate all` are left out, because they need your login. The checks have no key, and a pull request from someone else gets none either.
 
 The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
 
