@@ -49,17 +49,17 @@ index d93a036d3f01b2101804adbb606cba33b1327b36..e1710abbb4da7a679a41d7d5a0e81c4a
  	if (!resolved.found) throw new FactorySourceSessionResolutionError(resolved.reason);
  	const userId = args.attributeToUserId ?? resolved.connectedByUserId;
 diff --git a/dist/tools/session-tools.js b/dist/tools/session-tools.js
-index dd0a7f814ba7f66fc0238a524f820cfa422eb359..03ca21b448b24a3e0cee8274dc25091fde4916af 100644
+index dd0a7f814ba7f66fc0238a524f820cfa422eb359..5aec63fa9622d19d8824969246427b958f373201 100644
 --- a/dist/tools/session-tools.js
 +++ b/dist/tools/session-tools.js
 @@ -83,6 +83,14 @@ function createFactorySessionTools(scope, deps) {
  		const options = catalog.usable.length ? ` Models available to it: ${catalog.usable.slice(0, LISTED_MODELS).join(", ")}${catalog.usable.length > LISTED_MODELS ? ", …" : ""}.` : " No models are available to it; connect a provider credential first.";
  		return /* @__PURE__ */ new Error(catalog.known.has(modelId) ? `Model ${modelId} exists, but this session's credential scope (${catalog.scopeLabel}) has no credential for its provider.${options}` : `Unknown model ${modelId}.${options}`);
  	}
-+	/** Local patch: the usable model with this id. An id without its provider counts when exactly one provider has it. */
++	/** Local patch: the usable model with this id. An id without its provider counts when exactly one provider has it. An id that names one never means another. */
 +	function runnableModel(modelId, catalog) {
 +		if (catalog.usable.includes(modelId)) return modelId;
-+		const matches = catalog.usable.filter((id) => id.slice(id.indexOf("/") + 1) === modelId);
++		const matches = modelId.includes("/") ? [] : catalog.usable.filter((id) => id.slice(id.indexOf("/") + 1) === modelId);
 +		if (matches.length > 1) throw new Error(`Several providers have ${modelId}. Pass one of these ids: ${matches.join(", ")}.`);
 +		if (matches[0]) return matches[0];
 +		throw unrunnableModelError(modelId, catalog);

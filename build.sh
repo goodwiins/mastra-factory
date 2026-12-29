@@ -14,7 +14,8 @@ mkdir -p dist
 mkdir "$new"
 # A build that fails leaves nothing behind, and the last good one stays in use.
 trap 'rm -rf "$new"' EXIT
-cp -R src patches package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json "$new/"
+cp -R src package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json "$new/"
+if [ -d patches ]; then cp -R patches "$new/"; fi
 # A build made in this folder by hand leaves its page here. This build makes its own.
 rm -rf "$new/src/mastra/public/factory"
 echo "Copying the packages."

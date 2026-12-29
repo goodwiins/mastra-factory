@@ -66,8 +66,9 @@ The second review runs unless `./merge.sh` says off, also in a trial. When a rev
 2. Run `./idle.sh` until it says "A restart loses nothing." It lists the agents that work and the questions that wait, and ends with 0 only when there are none. When it says that its list is not complete, look at the board too.
 3. Run `login/uninstall.sh`.
 4. Run `./backup.sh`. Keep a copy of the files that you replace, then copy the new files.
-5. In built mode, run `./build.sh`.
-6. Run `login/install.sh`, or `MODE=built login/install.sh` for built mode.
+5. When `pnpm-lock.yaml` or `patches` is among them, run `pnpm install --frozen-lockfile`. Without it, the factory starts with the old packages and does not say so.
+6. In built mode, run `./build.sh`.
+7. Run `login/install.sh`, or `MODE=built login/install.sh` for built mode.
 
 In built mode a change does nothing until you run `./build.sh` and restart. `hooks/gate.mjs` and `phone.mjs` are not part of a build. A change in `hooks/gate.mjs` counts at once in both modes. To go back to an older build, write its folder name from `dist` into `dist/current` and restart.
 

@@ -91,7 +91,14 @@ ok('and starts nothing', bare.started().length === before, bare.started());
 
 const two = await factory({ inEnvironment: true, models: [OWN, 'other/claude-opus-5-6'] });
 const either = await two.call('factory_start_session', { prompt: 'look', model: 'claude-opus-5-6' });
-ok('a model that two providers have is refused, not guessed', /anthropic\/claude-opus-5-6.*other\/claude-opus-5-6/.test(either.error) && !two.started().length, either);
+ok('a model that two providers have is refused, not guessed', /^Several providers have claude-opus-5-6\..*anthropic\/claude-opus-5-6, other\/claude-opus-5-6/.test(either.error) && !two.started().length, either);
+
+// Some providers sell another one's models, under names such as `openrouter/anthropic/claude-opus-5-6`.
+const resold = await factory({ inEnvironment: true, models: [`openrouter/${OWN}`, MAC] });
+for (const [name, input] of [['factory_start_session', { prompt: 'look', model: OWN }], ['factory_switch_session_model', { sessionId: chat, modelId: OWN }]] as const) {
+  const other = await resold.call(name, input);
+  ok(`${name} does not take a named provider's model from another provider`, other.error.startsWith(`Unknown model ${OWN}.`) && !resold.used.length && !resold.started().length, { other, used: resold.used });
+}
 
 console.log(bad ? `${bad} FAILED` : 'all passed');
 process.exit(bad ? 1 : 0);
