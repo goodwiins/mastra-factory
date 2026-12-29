@@ -2,16 +2,13 @@
  * What merge.ts needs from GitHub: the facts about a pull request, and the only two things this server
  * changes there by itself. Both go through the owner's own `gh` command, which keeps its login to itself.
  */
-import { execFile } from 'node:child_process';
 import { userInfo } from 'node:os';
-import { promisify } from 'node:util';
 
-import { list, pull, read } from './github.js';
+import { list, programs, pull, read } from './github.js';
 import { judge, replaced, type Check, type MergeFacts } from './merge.js';
 import { NotNow } from './second.js';
 
 type Raw = Record<string, any>;
-const run = promisify(execFile);
 
 /** All pages of a list, or nothing when it is longer than `most`. */
 async function all(sourceId: string, path: string, most: number, get: typeof read) {
@@ -147,7 +144,7 @@ async function change(sourceId: string, number: string, verb: string, options: s
   const [repository, id] = pull({ sourceId, pullRequestId: number });
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/.test(repository)) throw new Error('This project has no GitHub repository.');
   try {
-    await run('gh', ['pr', verb, id, '--repo', repository, ...options], {
+    await programs.run('gh', ['pr', verb, id, '--repo', repository, ...options], {
       env: { HOME: userInfo().homedir, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`, GH_PROMPT_DISABLED: '1' },
       timeout: 60_000,
     });

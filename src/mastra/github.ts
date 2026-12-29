@@ -19,7 +19,8 @@ type Reads = Pick<
 type Raw = Record<string, any>;
 type Ref = { sourceId: string; pullRequestId: string; cursor?: string };
 
-const run = promisify(execFile);
+/** Starts a program and waits for it. `gh-check.ts` answers in its place, so that no check reaches GitHub. */
+export const programs = { run: promisify(execFile) };
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/;
 const PAGE = 100;
 
@@ -31,7 +32,7 @@ export async function read(sourceId: string, path: string): Promise<any> {
 async function get(path: string): Promise<any> {
   const home = userInfo().homedir;
   try {
-    const { stdout } = await run('gh', ['api', '--method', 'GET', path], {
+    const { stdout } = await programs.run('gh', ['api', '--method', 'GET', path], {
       env: { HOME: home, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`, GH_PROMPT_DISABLED: '1' },
       timeout: 20_000,
       maxBuffer: 32 * 1024 * 1024,

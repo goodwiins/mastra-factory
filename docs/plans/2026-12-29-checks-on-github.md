@@ -8,6 +8,8 @@
 
 **Tech stack:** GitHub Actions on `macos-26`, Node 24 from Homebrew, pnpm 10.33.0, the check runner `checks.mjs`.
 
+**Status:** built on 2026-12-29. The first run at GitHub passed. It took 100 seconds for the checks, 18 for the lock and 73 for the start with a build, plus about 40 in each job to install the packages. Of 39 faults put into copies of the new parts on purpose, the checks noticed all 39.
+
 ## What was found on 2026-12-29
 
 | Finding | How it was checked |
@@ -35,11 +37,12 @@
 3. `src/phone-check.ts`: who gets in, what the factory sees, answers that come bit by bit, live lines, the log, a factory that does not run.
 4. `src/scripts-check.ts`: `backup.sh`, `cleanup.sh`, `idle.sh`, `merge.sh` and `always.sh`, on tables that Mastra makes.
 5. `src/codex-check.ts`: how the second reviewer is started, what it may do, and that nothing of it stays.
-6. `src/mastra/worktree.ts`: the note on each copy, first as a failing case in `src/worktree-check.ts`.
-7. `src/start-check.ts`: start, sign-up, strangers, stop, build, and start of the build.
-8. `.github/workflows/checks.yml`, checked with `actionlint`. README.
-9. Break a copy of each new part on purpose, one fault at a time, and see that its check fails.
-10. Push a branch, read the first runs, and fix what only GitHub's Mac shows.
+6. `src/gh-check.ts`: what `gh` is asked for. Reading only reads, and a merge takes exactly the reviewed commit.
+7. `src/mastra/worktree.ts`: the note on each copy, first as a failing case in `src/worktree-check.ts`.
+8. `src/start-check.ts`: start, sign-up, strangers, stop, build, and start of the build.
+9. `.github/workflows/checks.yml`, checked with `actionlint`. README.
+10. Break a copy of each new part on purpose, one fault at a time, and see that its check fails.
+11. Push a branch, read the first runs, and fix what only GitHub's Mac shows.
 
 ## Limits that stay
 
