@@ -69,11 +69,11 @@ const link = await control.projectRepositories.link({ orgId, connectionId: conne
 
 const boards = createBoardRegistry();
 let working = false;
-const context = { runs: { inFlight: async () => working, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
-const engine = new ReviewBoardEngine(context, {
-  lend, find, wait: 1,
-  projectOf: async id => ({ name: 'sample', github: GITHUB, base: (await control.sessions.getBySessionId(id))!.baseBranch }),
-});
+let duringRunCheck: (() => Promise<void>) | undefined;
+const inFlight = async () => { await duringRunCheck?.(); return working; };
+const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
+const project = async (id: string) => ({ name: 'sample', github: GITHUB, base: (await control.sessions.getBySessionId(id))!.baseBranch });
+const engine = new ReviewBoardEngine(context, { lend, projectOf: project, find, wait: 1 });
 const plain = new DispatcherBoardEngine(context);
 
 const reviews = new LocalReviews(data);
@@ -410,6 +410,35 @@ await engine.retry();
 ok('recovery chooses the session base even if it is listed second', (await at(target.id)).metadata?.openPullRequestNumber === 41 && lent.has(41));
 ok('two matching PRs are ambiguous', !pickOpen([main, { ...main, number: 42 }], 'factory/two-bases', 'main'));
 
+// One card can have two sessions with separate open PRs. Listing order is not a choice.
+const multi = await newCard('Two branches', 'factory/first');
+await start(multi.id, 'plan', 'factory/selected');
+rows = [row(42, 'factory/first', first), row(43, 'factory/selected', first)];
+ok('two candidate PRs wait for a selection', (await human(multi.id, 'pr-review')).status === 'rejected' && !lent.has(42));
+for (const number of [42, 43]) {
+  await cards.attachSource({
+    orgId, id: multi.id, expectedRevision: (await at(multi.id)).revision,
+    source: { integrationId: 'github', type: 'pull-request', externalId: `github:11:pull-request:${number}`, url: rows[number - 42].html_url },
+    metadata: { githubRepositoryId: 11, githubPullRequestNumber: number, state: 'open', headBranch: rows[number - 42].head.ref },
+    cardMetadata: metadata => ({ ...metadata, openPullRequestNumber: number }),
+  });
+}
+const selection = await human(multi.id, 'pr-review');
+ok('the explicit working PR wins over the first session', selection.status === 'accepted' && lent.has(43) && !lent.has(42) &&
+  (await at(multi.id)).metadata?.openPullRequestNumber === 43, selection);
+const reviewer = await start(multi.id, 'review', 'factory/pr-43');
+const shared = [{ state: 'approved', at: new Date().toISOString(), commitId: first }];
+await report(multi.id, reviewer, 'approve', { reason: 'Approved PR 43.', headSha: first });
+ok('a shared SHA does not share approval with another attached PR',
+  await engine.approved('github:11:pull-request:43', shared) === first && !(await engine.approved('github:11:pull-request:42', shared)));
+const current = await at(multi.id);
+const records = current.metadata?.outcomeRecords as Record<string, object>;
+for (const mismatch of [{ changeRequestNumber: 42 }, { headSha: second }]) {
+  const outcomeRecords = { ...records, 'pr-review': { ...records['pr-review'], ...mismatch } };
+  await cards.update({ orgId, id: multi.id, userId, expectedRevision: (await at(multi.id)).revision, patch: { metadata: { outcomeRecords } } });
+  ok('the recorded approval must cover this PR and head', !(await engine.approved('github:11:pull-request:43', shared)), mismatch);
+}
+
 // Re-enter Review at precisely the instant of approval. The earlier visit cannot count.
 rows = [row(7, BRANCH, second)];
 await human(card.id, 'pr-review');
@@ -456,6 +485,12 @@ for (const point of ['facts', 'second', 'active run', 'board read', 'unchanged']
   working = false;
   ok(`only an unchanged approval reaches GitHub (${point})`, act.join() === (point === 'unchanged' ? 'merge' : ''), act);
 }
+
+duringRunCheck = async () => {
+  duringRunCheck = undefined;
+  ok('the owner intervened during the last active-run check', (await human(card.id, 'execute')).status === 'accepted');
+};
+ok('the earlier board read no longer counts', !(await mergeable()));
 
 for (const damaged of ['[', '{}', '[null]', '[{"state":"approved"}]']) {
   writeFileSync(join(data, 'reviews', 'made-up__sample-8.json'), damaged);

@@ -13,8 +13,11 @@ import { join } from 'node:path';
 
 import { DispatcherBoardEngine } from '@mastra/factory';
 import type { FactoryBoardEngineContext, FactoryTransitionRequest, FactoryTransitionResult } from '@mastra/factory';
-import { pullRequestReviewPhase, pullRequestSources } from '@mastra/factory/boards';
-import { reportedPhaseOutcome } from '@mastra/factory/boards/phase-outcomes';
+import {
+  CHANGE_REQUEST_AUTHOR_METADATA_KEY, isOpenPullRequestSource, pullRequestReviewPhase, pullRequestSourceNumber,
+  pullRequestSources, reviewedPullRequest, sourceExternalId,
+} from '@mastra/factory/boards';
+import { reportedPhaseOutcome, storedOutcomeRecords } from '@mastra/factory/boards/phase-outcomes';
 import { applyPhaseOutcome } from '@mastra/factory/rules/phase-outcome-move';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { FactoryIntegration } from '@mastra/factory/integrations/base';
@@ -55,6 +58,7 @@ const TRIES = 3;
 const RETRY_WORKERS = 3;
 /** Mastra hands at most this much of a review to the builder. */
 const LONGEST = 19_000;
+const pullId = (pull: OpenPullRequest) => `github:${pull.repositoryId}:pull-request:${pull.number}`;
 
 /** The open pull request from exactly this branch, out of GitHub's list. One from a fork does not count. */
 export function pickOpen(rows: Record<string, any>[], branch: string, target: string): OpenPullRequest | undefined {
@@ -160,14 +164,20 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
    * reported counts, and only for the commit that the reviewer's copy was given.
    */
   async approved(externalId: string, verdicts: Verdict[]) {
-    const card = await this.#cards.getBySource({ integrationId: 'github', type: 'pull-request', externalId });
+    const source = { integrationId: 'github', type: 'pull-request', externalId } as const;
+    const card = await this.#cards.getBySource(source);
     const stage = card?.stages[0];
     if (!card?.board || !stage || !this.#runs) return undefined;
     const { orgId, factoryProjectId, id: workItemId } = card;
     const board = (await toBoardSource(this.#boards).load(card)).get(card.board);
-    const records = card.metadata?.outcomeRecords as Record<string, { outcome?: string; at?: string }> | undefined;
-    const record = records?.[stage];
+    const record = storedOutcomeRecords(card.metadata)[stage];
     if (!board || pullRequestReviewPhase(board) !== stage || record?.outcome !== 'approve' || !record.at) return undefined;
+    // Multiple PRs can share both a card and a commit. Only the selected PR was reviewed.
+    const selected = reviewedPullRequest(card);
+    if (selected ? sourceExternalId(selected) !== externalId : card.externalSource?.externalId !== externalId) return undefined;
+    const number = Number(externalId.split(':').at(-1));
+    if (card.metadata?.openPullRequestNumber != null && card.metadata.openPullRequestNumber !== number) return undefined;
+    if (record.changeRequestNumber !== undefined && record.changeRequestNumber !== number) return undefined;
     if (tiedWithPreviousVisit(card, stage, record.at)) return undefined;
     const entered = Date.parse(card.stageHistory.filter(one => one.stage === stage).at(-1)?.enteredAt ?? '');
     const reported = Date.parse(record.at);
@@ -175,7 +185,10 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     if (verdict?.state !== 'approved' || !(Date.parse(verdict.at) >= entered)) return undefined;
     if (verdicts.some(({ state, at }) => state === 'changes-requested' && !(Date.parse(at) <= reported))) return undefined;
     if (!verdict.commitId || verdict.commitId !== card.metadata?.pullRequestHeadSha) return undefined;
-    return (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) ? undefined : verdict.commitId;
+    if (record.headSha && record.headSha.toLowerCase() !== verdict.commitId) return undefined;
+    if (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) return undefined;
+    const current = await this.#cards.getBySource(source);
+    return current?.id === card.id && current.revision === card.revision ? verdict.commitId : undefined;
   }
 
   async #recover(binding: Binding) {
@@ -252,18 +265,29 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
 
   /** The open pull request from a branch that this card's own chats work on. Another branch or a fork never counts. */
   async #find(card: Card) {
+    const pointer = card.metadata?.openPullRequestNumber;
+    const linked = typeof pointer === 'number' ? pullRequestSources(card).filter(source => pullRequestSourceNumber(source) === pointer) : [];
+    if (linked.length > 1) return undefined;
+    const selected = typeof pointer === 'number' && (!linked[0] || isOpenPullRequestSource(linked[0]));
+    const author = card.metadata?.[CHANGE_REQUEST_AUTHOR_METADATA_KEY];
     const seen = new Set<string>();
-    for (const { sessionId, branch } of Object.values(card.sessions)) {
+    let match: Match | undefined;
+    for (const [role, { sessionId, branch }] of Object.entries(card.sessions)) {
       if (!branch) continue;
+      if (!selected && typeof author === 'string' && author && role !== author) continue;
+      if (selected && linked[0]?.metadata?.headBranch && linked[0].metadata.headBranch !== branch) continue;
       const project = await this.#options.projectOf(sessionId);
       if (!project?.github || !project.base) continue;
       const key = `${project.github} ${branch} ${project.base}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const pull = await this.#options.find(project.github, branch, project.base);
-      if (pull) return { name: project.name, pull };
+      if (!pull || (selected && pull.number !== pointer)) continue;
+      if (selected && linked[0] && sourceExternalId(linked[0]) !== pullId(pull)) continue;
+      if (match && pullId(match.pull) !== pullId(pull)) return undefined;
+      match = { name: project.name, pull };
     }
-    return undefined;
+    return match;
   }
 
   /** Writes what a GitHub App's "pull request opened" and "new commits" events would have written. */
@@ -279,7 +303,7 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
       source: {
         integrationId: 'github',
         type: 'pull-request',
-        externalId: `github:${pull.repositoryId}:pull-request:${pull.number}`,
+        externalId: pullId(pull),
         url: pull.url,
       },
       metadata: {
