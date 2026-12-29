@@ -189,6 +189,8 @@ The Mastra packages have exact versions in `package.json`, because the code here
 
 `patches` holds changes to Mastra's own code, which `pnpm install` applies. The one for `@mastra/factory` lets a chat start side sessions when its repository is no longer in the factory's environment, and finds a model that is named without its provider. It is for one version only. When you upgrade, make it again for the new version, or remove it when `npm run checks -- side-session` passes without it.
 
+The patch for `mastra` stops the message box from opening and closing by itself on a phone. It adds one style rule to the page. It is for one version only: when you upgrade, look at the message box on a phone without the patch, and make it again only if the box still flickers.
+
 ## Scripts
 
 | Script | What it does |
