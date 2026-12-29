@@ -7,27 +7,36 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { z } from 'zod';
 
-export type Finding = {
-  severity: 'P0' | 'P1' | 'P2' | 'P3';
-  file: string;
-  line: number;
-  problem: string;
-  failure_scenario: string;
-  fix: string;
-  preexisting_on_base: boolean;
-  in_spec_scope: boolean;
-};
-export type Opinion = {
-  commitId: string;
-  at: string;
-  model: string;
-  verdict: 'approved' | 'changes-requested';
-  summary: string;
-  findings: Finding[];
+import type { ChatLine } from './chats.js';
+
+// Use the same fields for the form sent to Codex, its answer and the saved opinion.
+const finding = z.strictObject({
+  severity: z.enum(['P0', 'P1', 'P2', 'P3']),
+  file: z.string(),
+  line: z.number().refine(Number.isSafeInteger).meta({ type: 'integer' }),
+  problem: z.string(),
+  failure_scenario: z.string(),
+  fix: z.string(),
+  preexisting_on_base: z.boolean(),
+  in_spec_scope: z.boolean(),
+});
+const content = { summary: z.string(), findings: z.array(finding) };
+const answerForm = z.strictObject({ read_everything: z.boolean(), ...content });
+const { $schema, ...form } = z.toJSONSchema(answerForm);
+export const ANSWER = form;
+const saved = z.strictObject({
+  commitId: z.string().regex(/^[0-9a-f]{40}$/),
+  at: z.iso.datetime({ offset: true }),
+  model: z.string(),
+  verdict: z.enum(['approved', 'changes-requested']),
+  ...content,
   /** Whether a reviewer here was given the findings. */
-  told?: boolean;
-};
+  told: z.boolean().optional(),
+});
+export type Finding = z.infer<typeof finding>;
+export type Opinion = z.infer<typeof saved>;
 /** `earlier` is what the second reviewer found in an earlier commit of the same pull request. */
 export type Reader = (one: { sourceId: string; pullRequestId: string; commitId: string; earlier?: Opinion }) => Promise<{ model: string; answer: unknown }>;
 export type Second =
@@ -35,45 +44,24 @@ export type Second =
   | { state: 'running' }
   | { state: 'failed'; why: string };
 
-const text = { type: 'string' } as const, yes = { type: 'boolean' } as const;
-const shape = <T extends Record<string, unknown>>(properties: T) =>
-  ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties });
-/** The form of the answer that the model has to give. */
-export const ANSWER = shape({
-  read_everything: yes,
-  summary: text,
-  findings: {
-    type: 'array',
-    items: shape({
-      severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
-      file: text,
-      line: { type: 'integer' },
-      problem: text,
-      failure_scenario: text,
-      fix: text,
-      preexisting_on_base: yes,
-      in_spec_scope: yes,
-    }),
-  },
-});
-
 /** One line each: a line break in a model's text could pass for a heading of ours. */
 const flat = (value: string) => value.replace(/\s+/g, ' ').trim();
 
 /** What has to be fixed first. An old problem, or one outside the change, does not count, unless it is the worst kind. */
 export const blocking = ({ severity, preexisting_on_base, in_spec_scope }: Finding) =>
   severity === 'P0' || (severity === 'P1' && !preexisting_on_base && in_spec_scope);
+const verdict = (findings: Finding[]) => findings.some(blocking) ? 'changes-requested' : 'approved';
+const history = z.array(saved.refine(one => one.verdict === verdict(one.findings)))
+  .refine(all => new Set(all.map(one => one.commitId)).size === all.length);
 
 /** The answer as an opinion. Anything that is not in the agreed form is an error, never an approval. */
 export function opinion(commitId: string, model: string, answer: unknown): Opinion {
-  const { read_everything, summary, findings } = (answer ?? {}) as { read_everything?: unknown; summary?: unknown; findings?: unknown };
-  const good = (one: any): one is Finding =>
-    one && /^P[0-3]$/.test(one.severity) && ['file', 'problem', 'failure_scenario', 'fix'].every(key => typeof one[key] === 'string') &&
-    typeof one.preexisting_on_base === 'boolean' && typeof one.in_spec_scope === 'boolean';
-  if (typeof summary !== 'string' || !Array.isArray(findings) || !findings.every(good)) throw new Error('The answer is not in the agreed form.');
+  const parsed = answerForm.safeParse(answer);
+  if (!parsed.success) throw new Error('The answer is not in the agreed form.');
+  const { read_everything, summary, findings } = parsed.data;
   // No findings from a reviewer that could not read the change say nothing.
   if (read_everything !== true) throw new Error(`The change could not be read in full. ${summary}`);
-  return { commitId, at: new Date().toISOString(), model, verdict: findings.some(blocking) ? 'changes-requested' : 'approved', summary, findings };
+  return { commitId, at: new Date().toISOString(), model, verdict: verdict(findings), summary, findings };
 }
 
 /** The findings as text for a reviewer, a builder or the owner. */
@@ -117,6 +105,10 @@ An empty list of findings is a good answer when you read everything and found no
 
 /** A reason that may pass by itself, so it does not count as one of the tries. */
 export class NotNow extends Error {}
+/** Turning the feature off is a cancellation. A later request can start immediately. */
+export class ReviewOff extends Error {
+  constructor() { super('The second review was switched off.'); }
+}
 
 const TRIES = 3;
 const PAUSE = 10 * 60_000;
@@ -124,7 +116,7 @@ const PAUSE = 10 * 60_000;
 export class SecondReviews {
   readonly #data: string;
   readonly #read: Reader;
-  readonly #running = new Map<string, Promise<Second>>();
+  readonly #running = new Map<string, { work: Promise<Second>; since: number; title: string }>();
   readonly #failed = new Map<string, { times: number; at: number; why: string }>();
 
   constructor(data: string, read: Reader) {
@@ -139,7 +131,12 @@ export class SecondReviews {
 
   list(sourceId: string, pullRequestId: string): Opinion[] {
     const file = this.#file(sourceId, pullRequestId);
-    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    return existsSync(file) ? history.parse(JSON.parse(readFileSync(file, 'utf8'))) : [];
+  }
+
+  /** Background opinions can outlive the merge round that requested them. */
+  status(): ChatLine[] {
+    return Array.from(this.#running.values(), ({ since, title }) => ({ kind: 'agent', since, title }));
   }
 
   #save(sourceId: string, pullRequestId: string, one: Opinion) {
@@ -153,14 +150,22 @@ export class SecondReviews {
   /** The opinion on this commit, asked for once. A failure is tried again later, a few times. */
   async about(sourceId: string, pullRequestId: string, commitId: string): Promise<Second> {
     if (!/^[0-9a-f]{40}$/.test(commitId)) return { state: 'failed', why: 'Unknown commit.' };
-    const all = this.list(sourceId, pullRequestId);
+    const key = `${this.#file(sourceId, pullRequestId)} ${commitId}`;
+    const active = this.#running.get(key);
+    if (active) return active.work;
+    let all: Opinion[];
+    try {
+      all = this.list(sourceId, pullRequestId);
+    } catch {
+      return { state: 'failed', why: 'The saved second reviews could not be read or are inconsistent. Check the file before merging.' };
+    }
     const known = all.find(one => one.commitId === commitId);
     if (known) return { state: known.verdict, opinion: known };
-    const key = `${this.#file(sourceId, pullRequestId)} ${commitId}`;
     const before = this.#failed.get(key);
     if (before && (before.times >= TRIES || Date.now() - before.at < PAUSE)) return { state: 'failed', why: before.why };
-    const work = this.#running.get(key) ?? this.#ask(key, { sourceId, pullRequestId, commitId, earlier: all.at(-1) });
-    this.#running.set(key, work);
+    const work = this.#ask(key, { sourceId, pullRequestId, commitId, earlier: all.at(-1) })
+      .finally(() => this.#running.delete(key));
+    this.#running.set(key, { work, since: Date.now(), title: `Second review of ${sourceId}#${pullRequestId} at ${commitId.slice(0, 12)}` });
     return work;
   }
 
@@ -173,11 +178,10 @@ export class SecondReviews {
       return { state: found.verdict, opinion: found };
     } catch (error) {
       const why = flat(error instanceof Error ? error.message : String(error)).slice(0, 300);
+      if (error instanceof ReviewOff) return { state: 'failed', why };
       this.#failed.set(key, { times: (this.#failed.get(key)?.times ?? 0) + (error instanceof NotNow ? 0 : 1), at: Date.now(), why });
       console.warn(`[second review] ${one.sourceId}#${one.pullRequestId}: ${why}`);
       return { state: 'failed', why };
-    } finally {
-      this.#running.delete(key);
     }
   }
 

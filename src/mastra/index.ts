@@ -116,7 +116,7 @@ export const mastra = new Mastra({
 });
 
 // Before any chat is opened, so that none is missed.
-const chats: Chats = new Chats(Object.values(mastra.listAgentControllers()), session => engine.about(session));
+const chats: Chats = new Chats(Object.values(mastra.listAgentControllers()), session => engine.about(session), () => engine.reviewStatus());
 
 await factory.finalize();
 await claude.start();

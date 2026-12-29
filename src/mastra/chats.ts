@@ -17,11 +17,13 @@ const WAITS: Record<string, string> = { ask_user: 'a question', submit_plan: 'a 
 
 export class Chats {
   readonly #about: About;
+  readonly #background: () => ChatLine[];
   /** Mastra does not say since when something runs or waits, so the times are noted here. */
   readonly #open = new Map<string, { session: Session; since: number; asked: Map<string, number> }>();
 
-  constructor(controllers: Controller[], about: About) {
+  constructor(controllers: Controller[], about: About, background: () => ChatLine[] = () => []) {
     this.#about = about;
+    this.#background = background;
     for (const controller of controllers) {
       controller.onSessionCreated(session => {
         const chat = { session, since: Date.now(), asked: new Map<string, number>() };
@@ -74,6 +76,6 @@ export class Chats {
         lines.push({ kind: 'question', since: asked.get(toolCallId) ?? since, title: `${title}: ${WAITS[toolName] ?? `${toolName} to allow`}`, session: id });
       }
     }
-    return lines;
+    return lines.concat(this.#background());
   }
 }

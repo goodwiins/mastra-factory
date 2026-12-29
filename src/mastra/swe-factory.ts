@@ -102,6 +102,10 @@ export class SweFactory implements FactoryIntegration {
     return { connected: Boolean(this.#places) && !this.#problem };
   }
 
+  reviewStatus() {
+    return this.#second.status();
+  }
+
   get #control() {
     if (!this.#context) throw new Error('The server is not ready.');
     return this.#context.storage.sourceControl;
@@ -187,7 +191,11 @@ export class SweFactory implements FactoryIntegration {
   readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
     const project = this.projects().find(({ github }) => github === sourceId);
     if (!project) throw new Error('This server no longer has this project.');
-    return codex({ repository: join(this.#data, 'mirrors', `${project.name}.git`), objects: join(project.path, '.git', 'objects'), commitId, earlier, ...(await changeOf(sourceId, pullRequestId, commitId)) });
+    const change = await changeOf(sourceId, pullRequestId, commitId);
+    return codex({
+      repository: join(this.#data, 'mirrors', `${project.name}.git`),
+      objects: join(project.path, '.git', 'objects'), commitId, earlier, ...change,
+    }, () => mergeMode(this.#data) !== 'off');
   };
 
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
