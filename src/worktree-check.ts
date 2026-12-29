@@ -16,7 +16,7 @@ const on = (folder: string) => git(folder, 'branch', '--show-current');
 try {
   mkdirSync(join(main, '.claude/skills/one'), { recursive: true });
   git(main, 'init', '-q', '-b', 'main');
-  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.claude/settings.json\n.claude/skills/\n.agents/\n.env\n');
+  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.worktrees/\n.claude/settings.json\n.claude/skills/\n.agents/\n.env\n');
   writeFileSync(join(main, 'a.txt'), 'one\n');
   writeFileSync(join(main, '.mcp.json'), '{}');
   git(main, 'add', '-A');
@@ -101,6 +101,17 @@ try {
   for (const kept of [one, two, lost, older]) assert(existsSync(kept));
   assert(git(main, 'branch', '--list', 'factory/item-7'));
   console.log('PASS only clean copies of ended sessions are removed, and their branches stay');
+
+  // An agent can make a worktree of its own inside its copy. Git does not look into ignored folders, so it would delete that one too.
+  const ten = await copyFor(project, { id: id(10), branch: 'factory/item-10' }), inner = join(ten, '.worktrees/inner');
+  git(ten, 'worktree', 'add', '-q', '-b', 'inner', inner);
+  writeFileSync(join(inner, 'draft.txt'), 'mine');
+  const ended = async ({ session }: { session: string }) => session !== id(10);
+  assert.deepEqual(await sweep(project, ended), []);
+  assert.equal(readFileSync(join(inner, 'draft.txt'), 'utf8'), 'mine');
+  rmSync(inner, { recursive: true });
+  assert.deepEqual(await sweep(project, ended), [ten]);
+  console.log('PASS a copy stays while another worktree lies inside it');
 
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');

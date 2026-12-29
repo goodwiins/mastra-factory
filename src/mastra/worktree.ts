@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, realpathSync, rmSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -98,17 +98,21 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
 }
 
 /**
- * Removes the copies of sessions that no longer exist. Git refuses when a file was changed or added, and
- * the branch always stays. `live` tells whether a session exists, or whether any session has this branch.
+ * Removes the copies of sessions that no longer exist. Git refuses when a file was changed or added. A copy with
+ * another worktree inside it is left alone, and the branch always stays. `live` tells whether a session exists, or
+ * whether any session has this branch.
  */
 export function sweep(project: Source, live: (what: { session: string; branch?: string }) => Promise<boolean>): Promise<string[]> {
   const main = realpathSync(project.path);
   return inTurn(main, async () => {
     const removed: string[] = [];
-    for (const { path, branch } of await entries(main)) {
+    const all = await entries(main);
+    for (const { path, branch } of all) {
       const session = basename(path).replace(/^factory-/, '');
       if (dirname(path) !== join(main, '.claude', 'worktrees') || !basename(path).startsWith('factory-') || !SESSION.test(session)) continue;
       if (!existsSync(path) || (await live({ session, branch }))) continue;
+      // Git does not look into ignored folders. It would delete a worktree that an agent made in there, with unsaved files.
+      if (all.some(other => other.path.startsWith(path + sep) && existsSync(other.path))) continue;
       // A commit that no branch holds would be lost with the folder.
       if (!branch && !(await git(path, 'for-each-ref', '--count=1', '--contains', 'HEAD')).trim()) continue;
       if (await works(main, 'worktree', 'remove', path)) removed.push(path);
