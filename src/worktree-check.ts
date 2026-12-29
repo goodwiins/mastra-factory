@@ -1,0 +1,86 @@
+/** Checks the copy of a project that each `-my-mac` session gets. Everything is made up. No network, no `claude`. */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { copyFor, sweep } from './mastra/worktree.js';
+
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'factory-worktree-')));
+const main = join(temp, 'made up'), project = { name: 'made', path: main, base: 'main' };
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=Made Up', '-c', 'user.email=made@up.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const on = (folder: string) => git(folder, 'branch', '--show-current');
+
+try {
+  mkdirSync(join(main, '.claude/skills/one'), { recursive: true });
+  git(main, 'init', '-q', '-b', 'main');
+  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.claude/settings.json\n.claude/skills/\n.env\n');
+  writeFileSync(join(main, 'a.txt'), 'one\n');
+  writeFileSync(join(main, '.mcp.json'), '{}');
+  git(main, 'add', '-A');
+  git(main, 'commit', '-qm', 'start');
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":1}');
+  writeFileSync(join(main, '.claude/skills/one/SKILL.md'), 'skill');
+  writeFileSync(join(main, '.env'), 'KEY=made-up');
+  writeFileSync(join(main, 'a.txt'), 'the owner is editing this\n');
+
+  const [one, two] = await Promise.all([copyFor(project, { id: id(1), branch: 'factory/item-1' }), copyFor(project, { id: id(2), branch: 'factory/item-2' })]);
+  assert.notEqual(one, two);
+  assert.equal(on(one), 'factory/item-1');
+  assert.equal(on(two), 'factory/item-2');
+  assert.equal(on(main), 'main');
+  assert.equal(readFileSync(join(one, 'a.txt'), 'utf8'), 'one\n');
+  assert.equal(readFileSync(join(main, 'a.txt'), 'utf8'), 'the owner is editing this\n');
+  console.log('PASS two sessions get two copies, and the main folder is not touched');
+
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":1}');
+  assert(existsSync(join(one, '.claude/skills/one/SKILL.md')));
+  assert(!existsSync(join(one, '.env')));
+  assert.equal(git(one, 'status', '--porcelain'), '');
+  assert.equal(git(main, 'status', '--porcelain'), 'M a.txt');
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":2}');
+  writeFileSync(join(one, 'draft.txt'), 'mine');
+  assert.equal(await copyFor(project, { id: id(1), branch: 'factory/item-1' }), one);
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
+  assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
+  console.log('PASS ignored Claude settings come along and stay current, .env does not, and drafts stay');
+
+  assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
+  const older = join(main, '.worktrees/card');
+  git(main, 'worktree', 'add', '-q', '-b', 'factory/linear-old', older);
+  assert.equal(await copyFor(project, { id: id(4), branch: 'factory/linear-old' }), older);
+  console.log('PASS a branch that another worktree has is worked on there');
+
+  git(main, 'stash', '-q');
+  git(main, 'checkout', '-qb', 'factory/item-5');
+  await assert.rejects(copyFor(project, { id: id(5), branch: 'factory/item-5' }), /main folder/);
+  git(main, 'checkout', '-q', 'main');
+  assert.equal(on(await copyFor(project, { id: id(5), branch: 'factory/item-5' })), 'factory/item-5');
+  await assert.rejects(copyFor(project, { id: '../x', branch: 'factory/item-6' }), /session/);
+  await assert.rejects(copyFor(project, { id: id(6), branch: '--force' }), /branch name/);
+  console.log('PASS a branch in the main folder is refused, and so are odd names');
+
+  git(main, 'update-ref', 'refs/remotes/origin/main', 'main');
+  git(two, 'commit', '--allow-empty', '-qm', 'published');
+  git(main, 'update-ref', 'refs/remotes/origin/factory/item-7', 'factory/item-2');
+  const seven = await copyFor(project, { id: id(7), branch: 'factory/item-7' });
+  assert.equal(git(seven, 'rev-parse', 'HEAD'), git(two, 'rev-parse', 'HEAD'));
+  assert.throws(() => git(seven, 'config', '--get', 'branch.factory/item-7.merge'));
+  rmSync(seven, { recursive: true });
+  assert.equal(await copyFor(project, { id: id(7), branch: 'factory/item-7' }), seven);
+  assert.equal(on(seven), 'factory/item-7');
+  console.log('PASS a published branch is continued, and a deleted copy is made again');
+
+  const lost = await copyFor(project, { id: id(8), branch: 'factory/item-8' });
+  git(lost, 'checkout', '-q', '--detach');
+  git(lost, 'commit', '--allow-empty', '-qm', 'on no branch');
+  const removed = await sweep(project, async ({ session, branch }) => session === id(2) || branch === 'factory/item-5');
+  assert.deepEqual(removed, [seven]);
+  for (const kept of [one, two, lost, older]) assert(existsSync(kept));
+  assert(git(main, 'branch', '--list', 'factory/item-7'));
+  console.log('PASS only clean copies of ended sessions are removed, and their branches stay');
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}
