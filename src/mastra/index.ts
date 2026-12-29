@@ -12,6 +12,7 @@ import { Mastra } from '@mastra/core/mastra';
 import { createFactorySecretEncryption, MastraFactory } from '@mastra/factory';
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 
+import { Chats } from './chats.js';
 import { ClaudeCode } from './claude-code.js';
 import { ReadOnlyGithub } from './github-app.js';
 import { LockedSandbox } from './locked-sandbox.js';
@@ -30,6 +31,7 @@ const claude = new ClaudeCode({
   secret: setting('STATE_SECRET'),
   port: Number(process.env.CLAUDE_PORT ?? 4113),
   projects: session => engine.placesOf(session),
+  chats: { close: (...question) => chats.close(...question), status: () => chats.status() },
 });
 const engine: SweFactory = new SweFactory({
   data,
@@ -112,6 +114,9 @@ export const mastra = new Mastra({
   workers: prepared.workers,
   workflows: prepared.workflows,
 });
+
+// Before any chat is opened, so that none is missed.
+const chats: Chats = new Chats(Object.values(mastra.listAgentControllers()), session => engine.about(session));
 
 await factory.finalize();
 await claude.start();

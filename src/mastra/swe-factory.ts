@@ -18,10 +18,12 @@ import { z } from 'zod';
 import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
-import { markReady, mergeFacts, squashMerge } from './github-merge.js';
-import { Merger } from './merge.js';
+import { codex } from './codex.js';
+import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
+import { Merger, mergeMode } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
 import { copyFor, sweep } from './worktree.js';
+import { report, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -61,6 +63,7 @@ export class SweFactory implements FactoryIntegration {
   readonly #missing = new Map<string, number>();
   readonly #publisher: Publisher;
   readonly #reviews: LocalReviews;
+  readonly #second: SecondReviews;
 
   constructor(options: {
     data: string;
@@ -74,9 +77,12 @@ export class SweFactory implements FactoryIntegration {
     connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
     /** For tests: a made-up GitHub. */
     publisher?: Publisher;
+    /** For tests: a made-up second reviewer. */
+    reader?: Reader;
   }) {
     this.#publisher = options.publisher ?? new Publisher({ data: options.data });
     this.#reviews = new LocalReviews(options.data);
+    this.#second = new SecondReviews(options.data, options.reader ?? (one => this.#readWithCodex(one)));
     this.#connected = options.connected;
     this.#data = options.data;
     this.#groups = options.factories ?? [];
@@ -141,7 +147,13 @@ export class SweFactory implements FactoryIntegration {
     deleteComment: refuse,
     getReview: refuse,
     // A review stays on this Mac. On GitHub nobody can approve or refuse their own pull request, and these are the owner's.
-    createReview: async input => this.#reviews.create(input),
+    createReview: async input => {
+      // An approval counts for a merge only after a second reviewer read the same commit. The reviewer here gets its findings first.
+      if (input.event === 'approve' && input.commitId && mergeMode(this.#data) !== 'off') {
+        await this.#second.beforeApproval(input.sourceId, input.pullRequestId, input.commitId.toLowerCase(), () => mergeMode(this.#data) !== 'off');
+      }
+      return this.#reviews.create(input);
+    },
     listReviews: async input => {
       const page = await pullRequestReads.listReviews(input);
       return input.cursor ? page : { ...page, reviews: [...page.reviews, ...this.#reviews.list(input)] };
@@ -174,6 +186,13 @@ export class SweFactory implements FactoryIntegration {
     await lendCommit(this.#data, name, number, head);
   }
 
+  /** Codex reads the commit in a throw-away copy of the project's mirror, which has it since the card went to Review. */
+  readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
+    const project = this.projects().find(({ github }) => github === sourceId);
+    if (!project) throw new Error('This server no longer has this project.');
+    return codex({ repository: join(this.#data, 'mirrors', `${project.name}.git`), objects: join(project.path, '.git', 'objects'), commitId, earlier, ...(await changeOf(sourceId, pullRequestId, commitId)) });
+  };
+
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
@@ -187,6 +206,11 @@ export class SweFactory implements FactoryIntegration {
       commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
       facts: mergeFacts,
       owner: ownerLogin,
+      second: async (sourceId, pullRequestId, commitId) => {
+        const second = await this.#second.now(sourceId, pullRequestId, commitId);
+        if ('opinion' in second && second.opinion.findings.length) this.#reviews.note({ sourceId, pullRequestId }, commitId, second.opinion.model, report(second.opinion));
+        return second;
+      },
       ready: markReady,
       merge: squashMerge,
     });
@@ -291,8 +315,9 @@ export class SweFactory implements FactoryIntegration {
     return Promise.all(
       (await this.projectsOf(sessionId)).map(async (project, index) => {
         // The session's base branch is one of its own project. Another project starts from its own.
-        const path = await copyFor(project, { id: sessionId, branch: session.branch, base: index ? undefined : session.baseBranch });
-        return { ...project, path, main: project.path };
+        const base = (index ? undefined : session.baseBranch) ?? project.base;
+        const path = await copyFor(project, { id: sessionId, branch: session.branch, base });
+        return { ...project, base, path, main: project.path };
       }),
     );
   }
@@ -317,6 +342,16 @@ export class SweFactory implements FactoryIntegration {
         console.warn(`[swe-factory] Could not look for old copies of ${project.name}: ${error instanceof Error ? error.message : error}`);
       }
     }
+  }
+
+  /** Whose session this is, and what it is about: its card's title, or its own. */
+  async about(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return undefined;
+    const { orgId, userId, factoryProjectId } = session;
+    const cards = factoryProjectId ? await this.#context?.runtime?.workItems?.list({ orgId, factoryProjectId }) : undefined;
+    const card = cards?.find(({ sessions }) => Object.values(sessions).some(one => one.sessionId === sessionId));
+    return { orgId, userId, title: card?.title ?? session.title ?? session.branch };
   }
 
   projects(): Profile[] {

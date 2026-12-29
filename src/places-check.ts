@@ -94,6 +94,7 @@ try {
   const places = await engine.placesOf(wide.sessionId);
   assert.deepEqual(places.map(place => [place.name, place.path, place.main]), [['second', copy('second', wide), main('second')], ['first', copy('first', wide), main('first')]]);
   for (const { path } of places) assert.equal(on(path), 'factory/wide');
+  assert.deepEqual(places.map(({ base }) => base), ['develop', 'main']);
   console.log('PASS the other project of the same factory is a copy too, from its own base branch');
 
   const made = async (branch: string) => {

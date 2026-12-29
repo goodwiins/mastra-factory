@@ -1,10 +1,12 @@
 /** Checks what the owner is told before a push. All made up: local folders stand in for GitHub, and a script for `gh`. */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { outgoing } from './mastra/outgoing.js';
 
-const S = realpathSync('/private/tmp/claude-501/s/377618959130/scratchpad') + '/';
+// The temporary folder, by its real path: on a Mac the usual name is a link, and some checks compare paths.
+const S = realpathSync(tmpdir()) + '/';
 const root = mkdtempSync(S + 'made-up-out-'), path = join(root, 'project'), remote = join(root, 'remote'), data = join(root, 'data');
 const git = (...args: string[]) => execFileSync('/usr/bin/git', ['-C', path, ...args], { stdio: 'pipe', encoding: 'utf8' }).trim();
 const save = (name: string, text: string, message: string) => (writeFileSync(join(path, name), text), git('add', '-A'), git('commit', '-qm', message));

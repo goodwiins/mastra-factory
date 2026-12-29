@@ -271,6 +271,7 @@ export class Publisher {
       facts.secret === 'text' ? 'LOOK FIRST: something in it looks like a KEY or PASSWORD.' : facts.secret ? `LOOK FIRST: “${visible(facts.secret).replace(/\n/g, ' ⏎ ').replace(/[➜“”]/g, "'").slice(0, 160)}” is a kind of file that can hold keys.` : '',
       `Commit: ${facts.commit.slice(0, 12)} (${facts.commits} ${facts.commits === 1 ? 'commit' : 'commits'}).`,
       `Changes: ${facts.files.length} ${facts.files.length === 1 ? 'file' : 'files'}, +${added} −${removed} lines.`,
+      `If this branch already has an open pull request, that one gets the commit, the title${facts.body ? ' and the description' : ''} instead.`,
       `Allow covers this commit only. No answer publishes nothing.`,
       `Files: ${names.join(', ')}.`,
       `The agent wrote the rest. Title ➜ ${plain(facts.title, 300)}`,
@@ -366,10 +367,33 @@ export class Publisher {
     ]);
     // Checked here too, so that another pull request is never taken for this one.
     const existing = open.find(({ head, base }) => head.ref === input.branch && base.ref === input.base);
-    if (existing) return existing;
+    if (existing) {
+      // For some seconds after a push, GitHub can still show the old commit on the pull request. Mastra would take that
+      // for a wrong commit and try to close it. The branch itself is right at once, so that is what counts.
+      const now = (await this.#git(answer.name, ['ls-remote', remote, `refs/heads/${input.branch}`], login)).toString().split('\t')[0]?.trim();
+      if (now !== commit) return existing;
+      const shown = await this.#describe(input.github, existing, answer);
+      return { ...shown, head: { ...shown.head, sha: commit } };
+    }
     return this.#github([
       'api', '--method', 'POST', `repos/${input.github}/pulls`,
       '-f', `title=${input.title}`, '-f', `head=${input.branch}`, '-f', `base=${input.base}`, '-f', `body=${answer.body}`, '-F', 'draft=true',
     ]);
+  }
+
+  /** Gives an open pull request the title and description the owner allowed. Without a description, the old one stays. */
+  async #describe(github: string, existing: any, { title, body }: Asked) {
+    if (existing.title === title && (!body || existing.body === body)) return existing;
+    try {
+      return await this.#github([
+        'api', '--method', 'PATCH', `repos/${github}/pulls/${Number(existing.number)}`,
+        '-f', `title=${title}`, ...(body ? ['-f', `body=${body}`] : []),
+      ]);
+    } catch (error) {
+      // The commit is on GitHub already, and an error here would keep Mastra from noting the pull request on the card.
+      // The answer still has the old text, so the agent can see that it did not change.
+      console.warn(`[publish] The title and description of pull request ${existing.number} could not be updated. ${error instanceof Error ? error.message.split('\n')[0] : error}`);
+      return existing;
+    }
   }
 }

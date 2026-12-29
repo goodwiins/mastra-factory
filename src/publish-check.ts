@@ -1,12 +1,12 @@
 /**
  * Checks pushing to the outbox and publishing with the owner's Allow.
- * Everything is made up: a project under the scratch folder, a local Git folder standing in for
+ * Everything is made up: a project in the temporary folder, a local Git folder standing in for
  * GitHub, and a stand-in `gh` script. No network, no real repository.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { LockedSandbox, localCloneUrl, outboxOf } from './mastra/locked-sandbox.js';
 import { ALLOW, Publisher, branchName } from './mastra/publish.js';
@@ -15,6 +15,7 @@ import { SweFactory } from './mastra/swe-factory.js';
 const T = realpathSync(mkdtempSync(join(tmpdir(), 'publish-check-')));
 const data = join(T, 'data'), project = join(T, 'sample'), hub = join(T, 'made-up-github.git');
 const marker = join(T, 'hostile-code-ran'), calls = join(T, 'gh-calls.txt'), kind = join(T, 'visibility'), opened = join(T, 'pull-request-is-open');
+const titled = join(T, 'title'), described = join(T, 'description'), stuck = join(T, 'changes-fail');
 const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
 
 mkdirSync(data); mkdirSync(project);
@@ -26,8 +27,12 @@ git(project, 'commit', '-qam', 'more');
 execFileSync('/usr/bin/git', ['clone', '-q', '--bare', project, hub]);
 writeFileSync(kind, 'PUBLIC');
 writeFileSync(calls, '');
+writeFileSync(titled, 't');
+writeFileSync(described, '');
 // The stand-in `gh`: answers the three calls the server makes, and writes down every call.
 // Like GitHub, it lists the pull request once it is open, and refuses to open a second one.
+// Right after a push, GitHub still lists it with the commit from before, and so does this.
+// It keeps the title and description it is given.
 const gh = join(T, 'gh');
 writeFileSync(gh, `#!/bin/sh
 echo "$*" >> ${calls}
@@ -36,8 +41,11 @@ case "$1 $2" in
   "api --method") sha=$(/usr/bin/git --git-dir ${hub} rev-parse refs/heads/factory/test)
     if [ "$3" = GET ] && [ ! -e ${opened} ]; then echo "[]"; exit 0; fi
     if [ "$3" = POST ] && [ -e ${opened} ]; then echo "HTTP 422" >&2; exit 1; fi
+    if [ "$3" = PATCH ] && [ -e ${stuck} ]; then echo "HTTP 502" >&2; exit 1; fi
+    if [ "$3" != GET ]; then for word in "$@"; do case "$word" in title=*) printf %s "\${word#title=}" > ${titled};; body=*) printf %s "\${word#body=}" > ${described};; esac; done; fi
+    if [ "$3" != POST ]; then sha=$(/usr/bin/git --git-dir ${hub} rev-parse refs/heads/factory/test~1); fi
     if [ "$3" = GET ]; then echo "["; fi
-    echo "{\\"number\\":7,\\"title\\":\\"t\\",\\"html_url\\":\\"https://github.invalid/made-up/sample/pull/7\\",\\"user\\":{\\"login\\":\\"owner\\"},\\"assignees\\":[],\\"requested_reviewers\\":[],\\"labels\\":[],\\"body\\":\\"\\",\\"state\\":\\"open\\",\\"draft\\":true,\\"base\\":{\\"ref\\":\\"main\\"},\\"head\\":{\\"ref\\":\\"factory/test\\",\\"sha\\":\\"$sha\\"},\\"created_at\\":\\"x\\",\\"updated_at\\":\\"x\\"}"
+    echo "{\\"number\\":7,\\"title\\":\\"$(cat ${titled})\\",\\"html_url\\":\\"https://github.invalid/made-up/sample/pull/7\\",\\"user\\":{\\"login\\":\\"owner\\"},\\"assignees\\":[],\\"requested_reviewers\\":[],\\"labels\\":[],\\"body\\":\\"$(cat ${described})\\",\\"state\\":\\"open\\",\\"draft\\":true,\\"base\\":{\\"ref\\":\\"main\\"},\\"head\\":{\\"ref\\":\\"factory/test\\",\\"sha\\":\\"$sha\\"},\\"created_at\\":\\"x\\",\\"updated_at\\":\\"x\\"}"
     if [ "$3" = GET ]; then echo "]"; else touch ${opened}; fi;;
   *) exit 1;;
 esac
@@ -59,7 +67,8 @@ const fails = async (name: string, act: () => unknown, text: RegExp) => {
 };
 
 const projects = () => [{ name: 'sample', path: project, base: 'main', github: 'made-up/sample' }];
-const boxes = new LockedSandbox({ data, projects });
+// The made-up project has no page on GitHub, so nothing is asked there.
+const boxes = new LockedSandbox({ data, projects, downloads: { remote: () => join(T, 'nowhere.git') } });
 const start = async (sessionId: string) => {
   const box = boxes.create({ sessionId } as never);
   await box.start();
@@ -127,6 +136,9 @@ const there = () => { try { return execFileSync('/usr/bin/git', ['--git-dir', hu
 const posts = () => readFileSync(calls, 'utf8').split('\n').filter(line => line.startsWith('api --method POST ')).length;
 const sample = projects()[0]!;
 let count = 0;
+// The page sends the label of the choice as it is, and Mastra hands it to the tool unchanged. So the bare label is
+// what `resume` really holds. "User answered: Allow once" is what the built-in `ask_user` tells the model afterwards,
+// so here it must not count.
 const ask = async (title: string, body?: string) => {
   const key = `k${++count}`;
   let question = '';
@@ -320,6 +332,28 @@ await (await ask('Add one')).answer(ALLOW);
 const second: any = await engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never);
 ok('second publish returns the existing pull request, and the new commit is on the remote', second.id === '7' && second.headSha === tip() && there() === tip() && posts() === 1, second);
 ok('it asked GitHub for the pull request of that very branch', readFileSync(calls, 'utf8').includes(`api --method GET repos/made-up/sample/pulls -f state=open -f head=made-up:${BRANCH} -f base=main\n`));
+
+// The open pull request gets the title and description the owner allowed, and nothing the owner did not see.
+const patches = () => readFileSync(calls, 'utf8').split('\n').filter(line => line.startsWith('api --method PATCH '));
+const republish = async (title: string, body?: string): Promise<any> => {
+  const asking = await ask(title, body);
+  await asking.answer(ALLOW);
+  const result = await engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title, body, baseBranch: 'main', headBranch: BRANCH } as never);
+  return { ...result, question: asking.question };
+};
+ok('nothing is changed on GitHub while title and description are the same', patches().length === 0, patches());
+const told = await republish('Add four', 'Four files now.');
+ok('publishing again updates the title and description of the open pull request', patches().join() === 'api --method PATCH repos/made-up/sample/pulls/7 -f title=Add four -f body=Four files now.' && told.title === 'Add four' && told.body === 'Four files now.' && told.headSha === tip() && posts() === 1, { told, patches: patches() });
+ok('the question says that an open pull request gets them', /already has an open pull request, that one gets the commit, the title and the description/.test(told.question.split('The agent wrote the rest.')[0]!), told.question);
+const silent = await republish('Add four');
+ok('without a description the old one stays, and the question does not promise a change', silent.body === 'Four files now.' && patches().length === 1 && !/and the description/.test(silent.question), silent);
+await (await ask('Add four', 'Seen.')).answer(ALLOW);
+await fails('a description the owner did not see does not reach the open pull request', () => publisher.publish({ ...request('Add four'), body: 'Not seen.' }), /description is not the one/);
+ok('and GitHub keeps the old one', patches().length === 1 && readFileSync(described, 'utf8') === 'Four files now.');
+writeFileSync(stuck, '');
+const kept = await republish('Add four', 'Never arrives.');
+rmSync(stuck);
+ok('when GitHub refuses the change, the pull request comes back with its old description', kept.id === '7' && kept.body === 'Four files now.' && kept.headSha === tip() && patches().length === 2, kept);
 
 // What looks like a key is pointed out before the agent's own words. This branch is only asked about, never published.
 for (const [name, change, want] of [

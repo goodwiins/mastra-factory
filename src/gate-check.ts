@@ -10,14 +10,16 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCode } from './mastra/claude-code.js';
 import { FAKE, LEAN, LEAN_MCP, started } from './test-claude.js';
 
-const S = '/private/tmp/claude-501/s/377618959130/scratchpad/';
+// The temporary folder, by its real path: on a Mac the usual name is a link, and some checks compare paths.
+const S = realpathSync(tmpdir()) + '/';
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, 'hooks', 'gate.mjs');
 const key = createHmac('sha256', 's').update('claude-code').digest('hex');

@@ -1,8 +1,10 @@
 /** Real claude, made-up tools. */
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
 import { ClaudeCode } from './mastra/claude-code.js';
-const data = mkdtempSync('/private/tmp/claude-501/s/377618959130/scratchpad/claude-data-');
+const data = mkdtempSync(join(realpathSync(tmpdir()), 'claude-data-'));
 await new ClaudeCode({ data, secret: 's', port: 4199, projects: async () => [] }).start();
 const key = createHmac('sha256', 's').update('claude-code').digest('hex');
 const post = (body: object, auth = key) => fetch('http://127.0.0.1:4199/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${auth}` }, body: JSON.stringify({ model: 'sonnet', stream: true, ...body }) });
