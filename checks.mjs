@@ -3,6 +3,7 @@
  *
  * Usage: node checks.mjs                     build, then run every check that needs nothing else
  *        node checks.mjs <name> [arguments]  build, then run one, such as `risk`
+ *        node checks.mjs <name>,<name>       build, then run these side by side
  *        node checks.mjs list                show the names, and what some of them need
  *        node checks.mjs build               build only
  *
@@ -11,13 +12,19 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const built = join(root, 'checks');
 const names = readdirSync(join(root, 'src')).filter(file => file.endsWith('-check.ts')).map(file => file.slice(0, -'-check.ts'.length)).sort();
+
+/** How many checks run side by side. Some of them wait for time limits, so a busy Mac must keep room for them. */
+const AT_ONCE = Math.max(1, Math.min(4, availableParallelism() - 1));
+const SLOW = ['late', 'gate'];
+/** In the run of all, a check that hangs fails after this many minutes, so that the others still get their turn. */
+const LIMIT = 5;
 
 /** The parts of `gate` that run with a stand-in for `claude`, so they cost nothing. */
 const FREE = ['script', 'always', 'alwaysKey', 'alwaysForged', 'alwaysOff', 'alwaysDraft', 'moved', 'noAnswer', 'newMessage', 'onlyOnce', 'cannotAsk', 'alwaysCopy', 'inCopy', 'copyBusy'];
@@ -69,7 +76,12 @@ function run(name, given, loud) {
         if (loud) process.stdout.write(part);
       });
     }
+    const limit = loud ? undefined : setTimeout(() => {
+      text += `\nIt was stopped after ${LIMIT} minutes.`;
+      child.kill('SIGKILL');
+    }, LIMIT * 60_000);
     child.on('close', code => {
+      clearTimeout(limit);
       // `full-check.ts` ends with code 0 whatever it found, so its lines count too.
       const passed = code === 0 && !/^FAIL\b/m.test(text);
       if (!passed && !loud) console.log(text.trimEnd());
@@ -89,8 +101,10 @@ function list() {
 
 async function main([name, ...args]) {
   if (name === 'list') return list();
-  if (name && name !== 'build' && !names.includes(name)) {
-    console.error(`There is no check named ${name}. The names are:`);
+  const asked = name?.split(',') ?? [];
+  const unknown = name !== 'build' && asked.find(one => !names.includes(one));
+  if (unknown) {
+    console.error(`There is no check named ${unknown}. The names are:`);
     list();
     process.exit(2);
   }
@@ -101,13 +115,19 @@ async function main([name, ...args]) {
     process.exit(1);
   }
   if (name === 'build') return;
-  // One after the other: some use the same ports.
   const failed = [];
-  const chosen = name ? [name] : names.filter(one => !SPECIAL[one]?.needs);
-  for (const one of chosen) if (!(await run(one, args, Boolean(name)))) failed.push(one);
+  const chosen = name ? asked : names.filter(one => !SPECIAL[one]?.needs), loud = asked.length === 1;
+  // Side by side: no two checks use the same fixed port. The slow ones start first, so that none of them is left for last.
+  const waiting = chosen.toSorted((a, b) => SLOW.includes(b) - SLOW.includes(a));
+  const worker = async () => {
+    for (let one; (one = waiting.shift()); ) if (!(await run(one, loud ? args : [], loud))) failed.push(one);
+  };
+  await Promise.all(Array.from({ length: AT_ONCE }, worker));
   if (!name) {
     console.log('\nNot run:');
     for (const one of names) if (SPECIAL[one]?.needs) console.log(`  ${one}: it needs ${SPECIAL[one].needs}.`);
+  }
+  if (!loud) {
     console.log(`\n${failed.length ? `${failed.length} of ${chosen.length} checks FAILED: ${failed.join(', ')}` : `All ${chosen.length} checks passed.`}`);
   }
   process.exit(failed.length ? 1 : 0);
