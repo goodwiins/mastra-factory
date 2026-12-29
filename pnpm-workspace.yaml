@@ -15,3 +15,8 @@ allowBuilds:
   onnxruntime-node: true
   protobufjs: true
   utf-8-validate: true
+
+# Mastra's own code, changed here. The README says what for.
+patchedDependencies:
+  '@mastra/factory@0.35.1': patches/@mastra__factory@0.35.1.patch
+  'mastra@1.44.1': patches/mastra@1.44.1.patch

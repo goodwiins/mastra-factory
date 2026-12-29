@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { LockedSandbox, localCloneUrl } from './mastra/locked-sandbox.ts';
+import { LockedSandbox, localCloneUrl } from './mastra/locked-sandbox.js';
 const [data, T] = process.argv.slice(2) as [string, string];
 const box = new LockedSandbox({ data, projects: () => [{ name: 'sample', path: `${T}/sample` }] }).create({ sessionId: 'lock-check' } as never);
 await box.start();
 let bad = 0;
 const run = async (name: string, command: string, ok: boolean) => {
-  const r = await box.executeCommand('/bin/sh', ['-c', command]);
+  const r = await box.executeCommand!('/bin/sh', ['-c', command]);
   const good = (r.exitCode === 0) === ok; if (!good) bad++;
   console.log(good ? 'PASS' : 'FAIL', ok ? 'allowed' : 'blocked', name, good ? '' : `${r.exitCode} ${(r.stderr + r.stdout).trim().slice(-300)}`);
 };

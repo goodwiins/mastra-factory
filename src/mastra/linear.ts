@@ -1,21 +1,21 @@
 /** Linear as a read-only source of new work. */
 import { LinearIntegration } from '@mastra/factory/integrations/linear/integration';
 
-type Options = { clientId: string; clientSecret: string; engineIssues: () => ReadonlySet<string> };
+type Options = { clientId: string; clientSecret: string; taken: () => ReadonlySet<string> };
 
 export class ReadOnlyLinear extends LinearIntegration {
-  constructor({ engineIssues, ...credentials }: Options) {
+  constructor({ taken, ...credentials }: Options) {
     super(credentials);
     const { listItems, listIssues } = this.intake;
-    // Issues the engine already has are on the Jobs board. Showing them here invites doing them twice.
+    // These issues already have a card. Showing them here invites doing them twice.
     this.intake.listItems = async input => {
-      const known = engineIssues();
+      const known = taken();
       const page = await listItems(input);
       return { ...page, items: page.items.filter(({ metadata }) => !known.has(String(metadata?.identifier))) };
     };
     // The import that runs every few minutes uses this call.
     this.intake.listIssues = async input => {
-      const known = engineIssues();
+      const known = taken();
       const page = await listIssues(input);
       return { ...page, issues: page.issues.filter(({ identifier }) => !known.has(identifier)) };
     };

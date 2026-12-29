@@ -1,24 +1,29 @@
 /**
- * Connects this server to the owner's SWE Factory engine on this Mac.
+ * Connects this server to the owner's project folders on this Mac.
  *
- * Reads two things and writes neither: the engine's project profiles, which name a local
- * folder each, and the job list of its read-only dashboard. Each factory gets its own
- * projects as repositories and their jobs as cards on its Jobs board.
+ * Each factory gets its own projects as repositories. The SWE Factory engine that worked on them
+ * before is retired. Its old jobs stay as cards, and nothing here reads the engine any more.
  */
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import type { MastraFactory } from '@mastra/factory';
+import type { FactoryBoardEngineContext } from '@mastra/factory';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/integrations/base';
 
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
-import { pullRequest, pullRequestReads } from './github.js';
+import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
-import { localCloneUrl } from './locked-sandbox.js';
+import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
+import { codex } from './codex.js';
+import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
+import { Merger, mergeMode, mergeSetting } from './merge.js';
+import { LocalReviews, ReviewBoardEngine } from './review.js';
+import { copyFor, sweep } from './worktree.js';
+import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -29,42 +34,15 @@ type Source = { id: string; name: string; type: string };
 /** Kept in factories.json, so the owner can rename a factory or change its Linear project. */
 type Saved = Record<string, { id: string; linear?: boolean }>;
 type Place = Scope & { group: Group };
-type Job = {
-  id: string;
-  repo?: string | null;
-  phase?: string | null;
-  title?: string | null;
-  linear?: string | null;
-  linear_url?: string | null;
-  pr_url?: string | null;
-  owner_status?: string | null;
-  lease_state?: string | null;
-};
-
-const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/;
+/** The board with the retired engine's jobs. */
+const OLD_JOBS = 'jobs';
 const EVERY = 15_000;
-
-/** No column has a runner and no card can be dragged: the engine alone moves its jobs. */
-const BOARD = {
-  key: 'jobs',
-  name: 'Jobs',
-  description: 'Jobs of the SWE Factory engine. This board only shows them.',
-  phases: [
-    { key: 'needs-you', name: 'Needs you', kind: 'resting' as const, nextPhases: [] },
-    { key: 'working', name: 'Working', kind: 'resting' as const, nextPhases: [] },
-    { key: 'waiting', name: 'Waiting', kind: 'resting' as const, nextPhases: [] },
-    { key: 'merged', name: 'Merged', kind: 'terminal' as const },
-    { key: 'closed', name: 'Closed', kind: 'terminal' as const },
-  ],
-};
-
-export function column(job: Job) {
-  if (job.phase === 'merged') return 'merged';
-  if (job.phase === 'closed' || job.phase === 'abandoned') return 'closed';
-  if (job.owner_status === 'decision') return 'needs-you';
-  if (job.phase === 'escalated' || job.phase === 'blocked') return 'waiting';
-  return job.lease_state ? 'working' : 'waiting';
-}
+/** How often cards that wait for Review are tried again, and approved pull requests are looked at. */
+const RETRY = 120_000;
+/** How long to wait before Linear is asked again for a project it did not have. */
+const AGAIN = 10 * 60_000;
+/** How often the copies of deleted sessions are looked for. */
+const SWEEP = 60 * 60_000;
 
 const refuse = async (): Promise<never> => {
   throw new Error('This server opens draft pull requests only, after the owner allowed it. The owner does everything else on GitHub.');
@@ -73,26 +51,25 @@ const refuse = async (): Promise<never> => {
 export class SweFactory implements FactoryIntegration {
   readonly id = 'swe-factory';
   readonly #data: string;
-  readonly #profiles: string;
-  readonly #dashboard: string;
   readonly #folders: Profile[];
   readonly #groups: Group[];
   readonly #linear?: (owner: { orgId: string; userId: string }) => Promise<Source[]>;
-  readonly #shown = new Map<string, string>();
   #context?: IntegrationContext;
   #places?: Place[];
   #problem = '';
   readonly #connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
   #issues?: ReadonlySet<string>;
+  /** The Linear projects that were not found, by name, and when Linear was asked. */
+  readonly #missing = new Map<string, number>();
   readonly #publisher: Publisher;
+  readonly #reviews: LocalReviews;
+  readonly #second: SecondReviews;
 
   constructor(options: {
     data: string;
-    profiles?: string;
-    dashboard?: string;
     /** One factory each, the first being the one that already existed. Other projects get their own. */
     factories?: Group[];
-    /** Projects the engine does not know. */
+    /** The projects: one folder on this Mac each. */
     folders?: Profile[];
     /** The Linear projects this server can read. */
     linear?: (owner: { orgId: string; userId: string }) => Promise<Source[]>;
@@ -100,21 +77,22 @@ export class SweFactory implements FactoryIntegration {
     connected?: (owner: { orgId: string; userId: string }) => Promise<void>;
     /** For tests: a made-up GitHub. */
     publisher?: Publisher;
+    /** For tests: a made-up second reviewer. */
+    reader?: Reader;
   }) {
     this.#publisher = options.publisher ?? new Publisher({ data: options.data });
+    this.#reviews = new LocalReviews(options.data);
+    this.#second = new SecondReviews(options.data, options.reader ?? (one => this.#readWithCodex(one)));
     this.#connected = options.connected;
     this.#data = options.data;
     this.#groups = options.factories ?? [];
     this.#folders = options.folders ?? [];
     this.#linear = options.linear;
-    // HOME is this server's own folder, so ask the system for the owner's.
-    this.#profiles = options.profiles ?? join(userInfo().homedir, '.claude/factory/repos');
-    this.#dashboard = options.dashboard ?? 'http://127.0.0.1:9417';
   }
 
-  /** Linear issues that already have a job. Refuses to guess before the first successful read. */
+  /** Linear issues that already have a card from the retired engine. Refuses to guess before the first successful read. */
   issues() {
-    if (!this.#issues) throw new Error('The engine dashboard has not answered yet.');
+    if (!this.#issues) throw new Error('The cards have not been read yet.');
     return this.#issues;
   }
 
@@ -125,6 +103,10 @@ export class SweFactory implements FactoryIntegration {
 
   diagnostics() {
     return { connected: Boolean(this.#places) && !this.#problem };
+  }
+
+  reviewStatus() {
+    return this.#second.status();
   }
 
   get #control() {
@@ -153,7 +135,7 @@ export class SweFactory implements FactoryIntegration {
     getRepositoryAccess: async ({ orgId, repositoryId }) => {
       const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
       const profile = this.projects().find(({ name }) => name === repository?.externalId);
-      if (!profile) throw new Error('The engine no longer has this project.');
+      if (!profile) throw new Error('This server no longer has this project.');
       // Mastra insists on a token. This one opens nothing: the address leads to a local folder.
       return { cloneUrl: localCloneUrl(profile.name), authorization: { scheme: 'bearer', token: 'local' } };
     },
@@ -168,7 +150,20 @@ export class SweFactory implements FactoryIntegration {
     updateComment: refuse,
     deleteComment: refuse,
     getReview: refuse,
-    createReview: refuse,
+    // A review stays on this Mac. On GitHub nobody can approve or refuse their own pull request, and these are the owner's.
+    createReview: async input => {
+      // An approval counts for a merge only after a second reviewer read the same commit. The reviewer here gets its findings first.
+      if (input.event === 'approve' && input.commitId && mergeMode(this.#data) !== 'off') {
+        await this.#second.beforeApproval(input.sourceId, input.pullRequestId, input.commitId.toLowerCase(), () => mergeMode(this.#data) !== 'off');
+      }
+      return this.#reviews.create(input);
+    },
+    listReviews: async input => {
+      const page = await pullRequestReads.listReviews(input);
+      return input.cursor ? page : { ...page, reviews: [...page.reviews, ...this.#reviews.list(input)] };
+    },
+    // `gh` opens the agents' pull requests as the owner. Changes asked for in one of these go back to the builder.
+    isFactoryAuthor: async ({ login }) => login.toLowerCase() === (await ownerLogin()).toLowerCase(),
     updateReview: refuse,
     submitReview: refuse,
     dismissReview: refuse,
@@ -179,6 +174,64 @@ export class SweFactory implements FactoryIntegration {
     requestReviewers: refuse,
     removeRequestedReviewers: refuse,
   };
+
+  /** Full-access builders can finish without ever starting a locked checkout. */
+  async lendForReview(name: string, number: number, head: string) {
+    const project = this.projects().find(entry => entry.name === name);
+    if (!project) throw new Error('This server no longer has this project.');
+    // Lending an exact commit needs access to the objects, not a refresh of every
+    // branch. Join the setup or prepare it now if the mirror is missing or moved.
+    const folder = join(this.#data, 'mirrors', name + '.git');
+    const objects = join(realpathSync(join(project.path, '.git')), 'objects');
+    const alternate = join(folder, 'objects/info/alternates');
+    if (!existsSync(join(folder, 'HEAD')) || !existsSync(alternate) || readFileSync(alternate, 'utf8') !== objects + '\n') {
+      await mirror(this.#data, project);
+    }
+    await lendCommit(this.#data, name, number, head);
+  }
+
+  /** Codex reads the commit in a throw-away copy of the project's mirror, which has it since the card went to Review. */
+  readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
+    const setting = mergeSetting(this.#data);
+    if (!setting) throw new ReviewOff();
+    const project = this.projects().find(({ github }) => github === sourceId);
+    if (!project) throw new Error('This server no longer has this project.');
+    const change = await changeOf(sourceId, pullRequestId, commitId);
+    return codex({
+      repository: join(this.#data, 'mirrors', `${project.name}.git`),
+      objects: join(project.path, '.git', 'objects'), commitId, earlier, ...change,
+    }, setting.current);
+  };
+
+  /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
+  boardEngine(context: FactoryBoardEngineContext) {
+    const engine = new ReviewBoardEngine(context, {
+      lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
+      projectOf: sessionId => this.reviewProject(sessionId),
+      find: openPullRequest,
+      closed: closedForReplacement,
+    });
+    const merger = new Merger({
+      data: this.#data,
+      reviews: this.#reviews,
+      commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
+      facts: mergeFacts,
+      owner: ownerLogin,
+      second: async (sourceId, pullRequestId, commitId) => {
+        const second = await this.#second.now(sourceId, pullRequestId, commitId);
+        if ('opinion' in second && second.opinion.findings.length) this.#reviews.note({ sourceId, pullRequestId }, commitId, second.opinion.model, report(second.opinion));
+        return second;
+      },
+      ready: markReady,
+      merge: squashMerge,
+    });
+    const round = async () => {
+      await engine.retry();
+      await merger.round();
+    };
+    setInterval(() => void round().catch(error => console.warn('[review]', error)), RETRY).unref();
+    return engine;
+  }
 
   /** The tool that asks the owner before anything is published. The answer comes from the owner's page, never from an agent. */
   tools() {
@@ -197,16 +250,14 @@ export class SweFactory implements FactoryIntegration {
         execute: async ({ title, body }, context: any) => {
           const sessionId = context?.requestContext?.get('controller')?.sessionId;
           const call = context?.agent?.toolCallId ?? context?.toolCallId;
-          const session = sessionId && (await this.#control.sessions.getBySessionId(sessionId));
-          if (!session?.projectRepositoryId || !call) throw new Error('This chat has no repository, so nothing can be published.');
-          const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
-          const repository = linked && (await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId }));
-          const project = this.projects().find(({ name }) => name === repository?.externalId);
-          if (!project) throw new Error('The engine no longer has this project.');
+          const current = sessionId && (await this.#sessionProject(sessionId));
+          if (!current || !call) throw new Error('This chat has no repository, so nothing can be published.');
+          const { session, project } = current;
+          if (!project) throw new Error('This server no longer has this project.');
           return this.#publisher.ask({
             key: `${session.id}:${call}`,
             sessionId: session.id,
-            project: { ...project, base: session.baseBranch ?? project.base },
+            project,
             branch: session.branch,
             title,
             body,
@@ -218,22 +269,22 @@ export class SweFactory implements FactoryIntegration {
     };
   }
 
-  /** Connects once the owner has an account, then keeps the cards up to date. */
-  async start(factory: MastraFactory) {
+  /** Connects once the owner has an account, then keeps the list of taken issues up to date. */
+  async start() {
     const tick = async () => {
       let problem = '';
       try {
         if (!this.#places) {
-          const places = await this.#connect(factory);
+          const places = await this.#connect();
           if (places?.[0]) await this.#connected?.(places[0]);
           this.#places = places;
         }
         if (this.#places) {
-          await this.#showJobs(this.#places);
+          await this.#readOldJobs(this.#places);
           await this.#connectLinear(this.#places);
         }
       } catch (error) {
-        // Cards keep their last known state until the next successful read.
+        // The last known list stays until the next successful read.
         problem = error instanceof Error ? error.message : String(error);
       }
       if (problem && problem !== this.#problem) console.warn(`[swe-factory] ${problem}`);
@@ -241,6 +292,27 @@ export class SweFactory implements FactoryIntegration {
       setTimeout(tick, EVERY).unref();
     };
     await tick();
+    void this.#sweep();
+    setInterval(() => void this.#sweep(), SWEEP).unref();
+  }
+
+  /** Publishing and review must agree on the primary repository and target branch. */
+  async #sessionProject(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.projectRepositoryId) return;
+    const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
+    const repository = linked && await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId });
+    const project = this.projects().find(({ name }) => name === repository?.externalId);
+    return { session, project: project && { ...project, base: session.baseBranch || project.base } };
+  }
+
+  async reviewProject(sessionId: string) {
+    const current = await this.#sessionProject(sessionId);
+    if (!current?.project) return;
+    const { session, project } = current;
+    const pushed = await this.#control.sessionRepositories.listBySession({ sessionId });
+    const recorded = pushed.find(row => row.projectRepositoryId === session.projectRepositoryId && row.branch === session.branch);
+    return { ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId };
   }
 
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
@@ -261,19 +333,61 @@ export class SweFactory implements FactoryIntegration {
     return found;
   }
 
-  projects(): Profile[] {
-    const known = readdirSync(this.#profiles)
-      .filter(file => file.endsWith('.json'))
-      .map(file => {
-        const { path, base, gh_repo } = JSON.parse(readFileSync(join(this.#profiles, file), 'utf8'));
-        return { name: file.slice(0, -5), path, base, github: gh_repo };
-      });
-    return [...known, ...this.#folders.filter(({ name }) => !known.some(project => project.name === name))].map(
-      project => ({ ...project, path: String(project.path).replace(/^~(?=\/)/, userInfo().homedir) }),
+  /**
+   * Where a `-my-mac` chat works: in its own copy of each of those projects. `main` is the project's real folder.
+   * This makes the copies that are missing, so only starting an agent may call it.
+   */
+  async placesOf(sessionId: string): Promise<(Profile & { main: string })[]> {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return [];
+    return Promise.all(
+      (await this.projectsOf(sessionId)).map(async (project, index) => {
+        // The session's base branch is one of its own project. Another project starts from its own.
+        const base = (index ? undefined : session.baseBranch) ?? project.base;
+        const path = await copyFor(project, { id: sessionId, branch: session.branch, base }, realpathSync(this.#data));
+        return { ...project, base, path, main: project.path };
+      }),
     );
   }
 
-  async #connect(factory: MastraFactory): Promise<Place[] | undefined> {
+  /** Removes the clean copies of deleted sessions, in every project. */
+  async #sweep() {
+    const places = this.#places;
+    if (!places) return;
+    // Looked up for each copy, not once: a card can get a new session at any moment, and it works in the same copy.
+    const live = async ({ session, branch }: { session: string; branch?: string }) => {
+      if (await this.#control.sessions.getBySessionId(session)) return true;
+      for (const { orgId, factoryProjectId } of places) {
+        const sessions = await this.#control.sessions.listSharedByProject({ orgId, factoryProjectId });
+        if (sessions.some(other => other.branch === branch)) return true;
+      }
+      return false;
+    };
+    for (const project of this.projects()) {
+      try {
+        for (const path of await sweep(project, live, realpathSync(this.#data))) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
+      } catch (error) {
+        console.warn(`[swe-factory] Could not look for old copies of ${project.name}: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+  }
+
+  /** Whose session this is, and what it is about: its card's title, or its own. */
+  async about(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return undefined;
+    const { orgId, userId, factoryProjectId } = session;
+    const cards = factoryProjectId ? await this.#context?.runtime?.workItems?.list({ orgId, factoryProjectId }) : undefined;
+    const card = cards?.find(({ sessions }) => Object.values(sessions).some(one => one.sessionId === sessionId));
+    return { orgId, userId, title: card?.title ?? session.title ?? session.branch };
+  }
+
+  projects(): Profile[] {
+    // HOME is this server's own folder, so ask the system for the owner's.
+    return this.#folders.map(project => ({ ...project, path: project.path.replace(/^~(?=\/)/, userInfo().homedir) }));
+  }
+
+  async #connect(): Promise<Place[] | undefined> {
     const db = new DatabaseSync(join(this.#data, 'factory.db'), { readOnly: true });
     let owner;
     try {
@@ -310,9 +424,6 @@ export class SweFactory implements FactoryIntegration {
       places.push({ orgId, userId, factoryProjectId: project.id, group });
     }
     for (const place of places) await this.#linkRepositories(place);
-    await factory.upsertBoard(BOARD, {
-      projects: places.map(({ factoryProjectId }) => ({ orgId, factoryProjectId })),
-    });
     return places;
   }
 
@@ -329,13 +440,21 @@ export class SweFactory implements FactoryIntegration {
   async #connectLinear(places: Place[]) {
     const intake = this.#context?.storage.intake;
     const waiting = places.filter(({ group }) => group.linear && !this.#saved()[group.projects[0]!]?.linear);
+    // A factory that the owner marked as done in factories.json is no longer a problem.
+    for (const name of [...this.#missing.keys()]) if (!waiting.some(({ group }) => group.linear === name)) this.#missing.delete(name);
     if (!intake || !this.#linear || waiting.length === 0) return;
     const { orgId, userId } = waiting[0]!;
-    const sources = (await this.#linear({ orgId, userId })).filter(({ type }) => type === 'project');
-    if (sources.length === 0) return; // Linear is not connected yet.
-    for (const { factoryProjectId, group } of waiting) {
+    const due = waiting.filter(({ group }) => Date.now() - (this.#missing.get(group.linear!) ?? 0) >= AGAIN);
+    const sources = due.length ? (await this.#linear({ orgId, userId })).filter(({ type }) => type === 'project') : [];
+    if (due.length && sources.length === 0) return; // Linear is not connected yet.
+    for (const { factoryProjectId, group } of due) {
       const source = sources.find(({ name }) => name === group.linear);
-      if (!source) throw new Error(`Linear has no project named ${group.linear}.`);
+      if (!source) {
+        // One wrong name must not keep the other factories waiting. It is reported at the end.
+        this.#missing.set(group.linear!, Date.now());
+        continue;
+      }
+      this.#missing.delete(group.linear!);
       await intake.setBinding({ orgId, integrationId: 'linear', sourceId: source.id, factoryProjectId, userId, adminApproved: true });
       await intake.addSources({ orgId, integrationId: 'linear', sourceIds: [source.id] });
       const current = (await intake.getConfig({ orgId, integrationIds: ['linear'] })).linear;
@@ -344,6 +463,7 @@ export class SweFactory implements FactoryIntegration {
       const key = group.projects[0]!;
       this.#save({ ...saved, [key]: { ...saved[key]!, linear: true } });
     }
+    if (this.#missing.size) throw new Error(`Linear has no project named ${[...this.#missing.keys()].join(', ')}.`);
   }
 
   async #linkRepositories({ orgId, userId, factoryProjectId, group }: Place) {
@@ -383,58 +503,20 @@ export class SweFactory implements FactoryIntegration {
     }
   }
 
-  async #showJobs(places: Place[]) {
+  /**
+   * An old job that the owner moved to another board stands for its Linear issue, so the issue must not come in as
+   * a second card. Issues of the jobs left on the old board come in like any other.
+   */
+  async #readOldJobs(places: Place[]) {
     const cards = this.#context?.runtime?.workItems;
     if (!cards) throw new Error('The board is not ready.');
-    let rows: Job[];
-    try {
-      const response = await fetch(`${this.#dashboard}/api/jobs`, { signal: AbortSignal.timeout(10_000) });
-      if (!response.ok) throw new Error(`status ${response.status}`);
-      ({ rows } = (await response.json()) as { rows: Job[] });
-    } catch {
-      throw new Error('The engine dashboard does not answer. Cards show the last known state.');
-    }
-    this.#issues = new Set(rows.flatMap(({ linear }) => linear ?? []));
-    for (const [index, { orgId, userId, factoryProjectId, group }] of places.entries()) {
-      // Jobs without a known project stay with the first factory.
-      const here = (job: Job) =>
-        places.some(place => place.group.projects.includes(job.repo ?? ''))
-          ? group.projects.includes(job.repo ?? '')
-          : index === 0;
-      // The owner can move a card to another board. Leave it there.
-      const moved = new Set<string | undefined>();
-      const elsewhere = new Set(rows.filter(job => !here(job)).map(({ id }) => id));
-      for (const card of await cards.list({ orgId, factoryProjectId })) {
-        // An issue the engine took while its card still waited here is now a job.
-        if (card.externalSource?.integrationId === 'linear') {
-          const issue = /\/issue\/([A-Z0-9]+-\d+)(\/|$)/.exec(card.externalSource.url ?? '')?.[1];
-          const untouched = card.stages.join() === 'intake' && Object.keys(card.sessions).length === 0;
-          if (issue && untouched && this.#issues.has(issue)) await cards.delete({ orgId, id: card.id });
-        }
-        if (card.externalSource?.integrationId !== this.id) continue;
-        if (card.board !== BOARD.key) moved.add(card.externalSource.externalId);
-        else if (elsewhere.has(card.externalSource.externalId)) await cards.delete({ orgId, id: card.id });
-      }
-      for (const job of rows) {
-        if (!job.phase || !JOB_ID.test(job.id) || !here(job)) continue;
-        const input = {
-          board: BOARD.key,
-          title: (job.title || job.id).slice(0, 500),
-          stages: [column(job)],
-          externalSource: {
-            integrationId: this.id,
-            type: 'job',
-            externalId: job.id,
-            url: job.pr_url || job.linear_url || undefined,
-          },
-          metadata: { job: job.id, project: job.repo, issue: job.linear, phase: job.phase },
-        };
-        const shown = JSON.stringify(input);
-        if (this.#shown.get(job.id) === shown) continue;
-        const reuseMode = moved.has(job.id) ? 'non-stage' : 'update';
-        await cards.upsert({ orgId, userId, factoryProjectId, input, reuseMode });
-        this.#shown.set(job.id, shown);
+    const issues = new Set<string>();
+    for (const { orgId, factoryProjectId } of places) {
+      for (const { board, externalSource, metadata } of await cards.listShared({ orgId, factoryProjectId })) {
+        const issue = metadata?.issue;
+        if (externalSource?.integrationId === this.id && board !== OLD_JOBS && typeof issue === 'string') issues.add(issue);
       }
     }
+    this.#issues = issues;
   }
 }

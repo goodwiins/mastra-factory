@@ -14,6 +14,8 @@ export type Where = {
   cwd: string;
   /** The chat's own project folders. */
   folders: string[];
+  /** The owner's main folders of those projects, when the chat has copies of its own. */
+  main?: string[];
   /** The factory's data folder. It holds keys, so reading it also asks. */
   data: string;
   /** The factory's source folder. */
@@ -272,6 +274,23 @@ function bringsOver([verb, from = '', ...branches]: string[], where: Where) {
   }
 }
 const RG_RUNS = 'makes rg run another program';
+const IN_MAIN = "changes the owner's main project folder or another session's copy, and this chat has a copy of its own";
+/** Git commands that change nothing where they run. `fetch` only brings in what GitHub has. */
+const MAIN_READS = /^(status|diff|log|show|blame|grep|ls-files|ls-tree|ls-remote|rev-parse|rev-list|describe|shortlog|cat-file|merge-base|show-ref|for-each-ref|check-ignore|fetch|version|help)$/;
+/** A copy lies inside the main folder, so the chat's own copies are left out. */
+function inMain(path: string, where: Where) {
+  const at = real(path);
+  return !!where.main && within(at, where.main.map(real)) && !within(at, where.folders.map(real));
+}
+/** Commands that change every file they name, and those that only change the last one. Reading from the main folder is fine. */
+const CHANGES_EACH = /^(rm|rmdir|unlink|mv|tee|touch|mkdir|truncate|chmod)$/;
+const CHANGES_LAST = /^(cp|ln|install|rsync)$/;
+function changesMain(name: string, args: string[], where: Where) {
+  const files = args.filter(arg => !/^[-<>|]/.test(arg));
+  const each = CHANGES_EACH.test(name) || (name === 'sed' && has(args, /^-[nEr]*i/, '--in-place'));
+  const changed = each ? files : CHANGES_LAST.test(name) ? files.slice(-1) : [];
+  return changed.some(file => !/[$`]/.test(home(file, where.cwd)) && inMain(place(file, where), where));
+}
 const THROUGH_LINKS = "reads a locked agent's folder in a way that can follow a link that agent made";
 /** Options that make a plain reader follow links it meets below a folder. */
 const FOLLOWS: Record<string, RegExp> = {
@@ -310,6 +329,8 @@ function writing(word: string, where: Where) {
   if (star >= 0) word = word.slice(0, word.lastIndexOf('/', star) + 1) || '.';
   const path = place(word, where);
   if (within(path, [real(where.data), real(where.source)])) return "changes the factory's own folder";
+  // Before the kinds of file: auto mode may let a write to the main folder's `.env` through.
+  if (inMain(path, where)) return IN_MAIN;
   if (secretFile(path) || secretFile(word)) return 'changes a file that can hold secrets';
   if (ownRules(path) || ownRules(word)) return OWN_RULES;
   if (within(path, where.folders.map(real))) return undefined;
@@ -461,11 +482,16 @@ function git(args: string[], where: Where): string | undefined {
       const folder = place(rest.shift() ?? '', where);
       if (!within(folder, where.folders.map(real))) odd ??= 'uses git in a folder outside this chat';
       where = { ...where, cwd: folder };
-    } else if (/^--(git-dir|work-tree|exec-path)=/.test(option)) odd ??= 'points git at another folder';
+    } else if (/^--(git-dir|work-tree|exec-path)=/.test(option)) {
+      odd ??= 'points git at another folder';
+      const folder = place(option.slice(option.indexOf('=') + 1), where);
+      if (inMain(folder, where)) where = { ...where, cwd: folder };
+    }
   }
   const [verb = '', ...more] = rest;
   const names = plain(more);
   if (verb === 'push') return 'pushes to a remote';
+  if (inMain(where.cwd, where) && !MAIN_READS.test(verb) && !(verb === 'worktree' && names[0] === 'list')) return IN_MAIN;
   if (odd) return odd;
   if (verb === 'merge' || verb === 'pull' || verb === 'rebase') return 'merges or rewrites commits';
   if (verb === 'clean') return has(more, /^-[a-zA-Z]*n/, '--dry-run') ? undefined : 'deletes files that git does not track';
@@ -491,12 +517,53 @@ function git(args: string[], where: Where): string | undefined {
   return 'is a git command that can change history, remotes or files';
 }
 
+/** Options of `gh api` that take the next word as their value. */
+const GH_API_VALUE = /^(-i*[XfFHpqt]|--(method|field|raw-field|input|header|preview|jq|template|hostname|cache))$/;
+
+/**
+ * Whether this is `gh api graphql` with one query written out in full, which GitHub only answers. `gh` sends
+ * every GraphQL call as a POST, so the text decides: a document that starts as a query can only change
+ * something through a second operation, and GitHub runs that one only when `operationName` names it.
+ * Every option that is not known here, and every value from a file, counts as unreadable.
+ */
+function onlyAsks(args: string[]) {
+  const rest = [...args];
+  if (rest.shift() !== 'api') return false;
+  const fields: string[] = [];
+  let endpoints = 0;
+  while (rest.length) {
+    const arg = rest.shift()!;
+    const glued = /^(?:-[fF]|--(?:field|raw-field)=)([\s\S]+)$/.exec(arg)?.[1];
+    if (glued !== undefined) fields.push(glued);
+    else if (/^(-[fF]|--(field|raw-field))$/.test(arg)) fields.push(rest.shift() ?? '');
+    else if (/^(-[qt]|--(jq|template))$/.test(arg)) rest.shift();
+    else if (arg === 'graphql') endpoints++;
+    else if (!/^(--(jq|template)=[\s\S]*|--paginate|--slurp|--include|-i|--silent)$/.test(arg)) return false;
+  }
+  const documents: string[] = [];
+  for (const field of fields) {
+    const [, name, value = ''] = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(field) ?? [];
+    if (!name || name === 'operationName' || value.startsWith('@')) return false;
+    if (name === 'query') documents.push(value);
+  }
+  const [document = ''] = documents;
+  return endpoints === 1 && documents.length === 1 && /^\s*(query\b|\{)/.test(document) && !/\b(mutation|subscription)\b|`|\$[({]/i.test(document);
+}
+
 function github(args: string[]): string | undefined {
   const [group = '', verb = ''] = plain(args);
   if (group === 'api') {
-    const method = /^(-X|--method)$/.test(args[1] ?? '') ? args[2] : /^-X(.+)/.exec(args.find(arg => /^-X./.test(arg)) ?? '')?.[1];
-    const sends = has(args, '-f', '-F', '--field', '--raw-field', '--input', /^-[fF]./) || args.some(arg => /^(-X|--method)$/.test(arg));
-    if (sends && !(method?.toUpperCase() === 'GET' && args.filter(arg => /^(-X|--method)$/.test(arg)).length === 1)) return 'changes something on GitHub';
+    if (onlyAsks(args)) return undefined;
+    // Every method given, in any spelling: `-X PUT`, `-XPUT`, `-iXPUT`, `--method PUT`, `--method=PUT`.
+    const methods = args.flatMap((arg, index) => {
+      const glued = /^(?:-i*X=?|--method=)([\s\S]+)$/.exec(arg)?.[1];
+      if (glued === undefined && !/^(-i*X|--method)$/.test(arg)) return [];
+      // Right after an option that waits for a value, as in `-f --method=GET`, this is that value and not a method.
+      return [GH_API_VALUE.test(args[index - 1] ?? '') ? '' : (glued ?? args[index + 1] ?? '')];
+    });
+    if (methods.length > 1 || methods.some(method => method.toUpperCase() !== 'GET')) return 'changes something on GitHub';
+    // With fields, `gh` sends a POST unless it is told to GET.
+    if (!methods.length && has(args, '--field', '--raw-field', '--input', /^-i*[fF]/)) return 'changes something on GitHub';
     if (/graphql/.test(args.join(' '))) return 'changes something on GitHub';
     return undefined;
   }
@@ -575,7 +642,8 @@ function command(words: Command, where: Where, piped = false): string | undefine
   // What is sent out counts before anything else about the command, so that nothing else hides it.
   const inner = WRAPPERS.test(name) ? args.findIndex(arg => /^(git|gh)$/.test(basename(arg))) : -1;
   const sent = name === 'git' ? git(args, where) : name === 'gh' ? github(args) : inner >= 0 ? command(args.slice(inner), { ...where }, piped) : undefined;
-  if (sent && SENDS.test(sent)) return sent;
+  if (sent && (SENDS.test(sent) || sent === IN_MAIN)) return sent;
+  if (changesMain(name, args, where)) return IN_MAIN;
   const scripts = name === 'sed' ? sedScripts(args).filter(index => onlyShows(args[index]!)) : [];
   // `cd` and `:` read nothing themselves. What follows a `cd` is judged in the new folder.
   const by = reader || /^(cd|pushd|:)$/.test(name) ? 'plain' : name;
@@ -858,7 +926,7 @@ const OWNER =
   /(^|, which |, and so maybe )(pushes |changes something on GitHub|reads or changes the GitHub login|publishes |reads the factory's|changes the factory's|changes the rules Claude Code works under)|whose name says it ships/;
 const SENDS = /^(pushes to a remote|changes something on GitHub|reads or changes the GitHub login)/;
 /** What auto mode cannot know: a locked agent can leave a trap in its folder. There is a safe way, so nobody is asked. */
-const LOCKED = [GIT_IN_SANDBOX, IN_SANDBOX, THROUGH_LINKS, FROM_SANDBOX];
+const LOCKED = [GIT_IN_SANDBOX, IN_SANDBOX, THROUGH_LINKS, FROM_SANDBOX, IN_MAIN];
 const SAFE_WAY =
   'Not run, and nobody was asked. To use work from a locked agent\'s folder, first bring its branch into the project with `git fetch <that folder> <branch>:<branch>` as a command of its own, with the path written out and no options, then work with the branch there. Reading single files in that folder with Read, cat or grep also works.';
 /** Shows that a command may publish, for one that this file cannot read with certainty, such as a script on the command line. */
@@ -902,6 +970,7 @@ export function autoRisk(tool: string, input: Record<string, unknown> | undefine
   const reason = risk(tool, input, { ...where, auto: true });
   if (!reason) return undefined;
   if (OWNER.test(reason)) return { ask: reason };
+  if (reason === IN_MAIN) return { advice: `It ${reason}. Not run, and nobody was asked. Do the same in ${where.folders.join(' or ')}.` };
   if (LOCKED.includes(reason)) return { advice: `It ${reason}. ${SAFE_WAY}` };
   if (tool.startsWith('mcp__') && TOOL_PUBLISHES.test(tool.split('__').slice(2).join('_'))) return { ask: `${reason}, and may publish something` };
   return typeof input?.command === 'string' && mayPublish(input.command, { ...where, auto: true }) ? { ask: `${reason}, and may publish something` } : undefined;

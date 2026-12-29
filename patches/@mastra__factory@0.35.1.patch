@@ -1,0 +1,111 @@
+diff --git a/dist/session/factory-session.js b/dist/session/factory-session.js
+index d93a036d3f01b2101804adbb606cba33b1327b36..e1710abbb4da7a679a41d7d5a0e81c4a304db69e 100644
+--- a/dist/session/factory-session.js
++++ b/dist/session/factory-session.js
+@@ -6,7 +6,7 @@ import { resolveTenantProviderDefaultModel } from "../routes/tenant-credentials.
+ import { FactoryDispatchError } from "../rules/dispatch-errors.js";
+ import { effectiveModelScope, factoryPrincipalId } from "../storage/domains/projects/base.js";
+ import { SourceControlConnectionNotFoundError } from "../storage/domains/source-control/base.js";
+-import { resolveEnvironmentRepositories } from "./environment-repositories.js";
++import { resolveEnvironmentRepositories, resolveSessionRepositories } from "./environment-repositories.js";
+ import { seedSessionOrg } from "./org-seed.js";
+ // src/session/factory-session.ts
+ var FactorySourceControlConflictError = class extends Error {};
+@@ -119,7 +119,7 @@ var FactorySourceSessionResolutionError = class extends Error {
+ * handle's own `integrationId` — nothing here is provider-specific.
+ */
+ async function resolvePrimaryEnvironmentRepository(args) {
+-	const { sourceControl, orgId, factoryProjectId, projectRepositoryId } = args;
++	const { sourceControl, orgId, factoryProjectId, projectRepositoryId, parentSession } = args;
+ 	if (!(await sourceControl.connections.list({
+ 		orgId,
+ 		factoryProjectId
+@@ -127,11 +127,15 @@ async function resolvePrimaryEnvironmentRepository(args) {
+ 		found: false,
+ 		reason: "connection"
+ 	};
+-	const primary = (await resolveEnvironmentRepositories({
++	// Local patch: a side session may use the repository its parent chat is filed under, also when that one left the environment.
++	const primary = (await (parentSession ? resolveSessionRepositories({
++		sourceControl,
++		session: parentSession
++	}) : resolveEnvironmentRepositories({
+ 		sourceControl,
+ 		orgId,
+ 		factoryProjectId
+-	})).find((candidate) => projectRepositoryId === void 0 || candidate.link.id === projectRepositoryId);
++	}))).find((candidate) => projectRepositoryId === void 0 || candidate.link.id === projectRepositoryId);
+ 	if (!primary) return {
+ 		found: false,
+ 		reason: "repository"
+@@ -165,7 +169,8 @@ async function ensureFactorySourceSession(args) {
+ 		sourceControl,
+ 		orgId,
+ 		factoryProjectId,
+-		projectRepositoryId
++		projectRepositoryId,
++		parentSession: args.parentSession
+ 	});
+ 	if (!resolved.found) throw new FactorySourceSessionResolutionError(resolved.reason);
+ 	const userId = args.attributeToUserId ?? resolved.connectedByUserId;
+diff --git a/dist/tools/session-tools.js b/dist/tools/session-tools.js
+index dd0a7f814ba7f66fc0238a524f820cfa422eb359..5aec63fa9622d19d8824969246427b958f373201 100644
+--- a/dist/tools/session-tools.js
++++ b/dist/tools/session-tools.js
+@@ -83,6 +83,14 @@ function createFactorySessionTools(scope, deps) {
+ 		const options = catalog.usable.length ? ` Models available to it: ${catalog.usable.slice(0, LISTED_MODELS).join(", ")}${catalog.usable.length > LISTED_MODELS ? ", …" : ""}.` : " No models are available to it; connect a provider credential first.";
+ 		return /* @__PURE__ */ new Error(catalog.known.has(modelId) ? `Model ${modelId} exists, but this session's credential scope (${catalog.scopeLabel}) has no credential for its provider.${options}` : `Unknown model ${modelId}.${options}`);
+ 	}
++	/** Local patch: the usable model with this id. An id without its provider counts when exactly one provider has it. An id that names one never means another. */
++	function runnableModel(modelId, catalog) {
++		if (catalog.usable.includes(modelId)) return modelId;
++		const matches = modelId.includes("/") ? [] : catalog.usable.filter((id) => id.slice(id.indexOf("/") + 1) === modelId);
++		if (matches.length > 1) throw new Error(`Several providers have ${modelId}. Pass one of these ids: ${matches.join(", ")}.`);
++		if (matches[0]) return matches[0];
++		throw unrunnableModelError(modelId, catalog);
++	}
+ 	const switchModel = createTool({
+ 		id: "factory_switch_session_model",
+ 		description: "Look up or switch the model of a session you own in this Factory (side, work item, or review session). When someone describes a model by purpose, family, or preference rather than an exact ID, call with sessionId alone first to list models the target session can actually use. Interpret their intent against that list, then call with the chosen exact modelId to switch; do not use their words as a guessed model ID. The session uses the model from its next run: a run in progress finishes on the model it started with. User-scoped sessions use their owner credentials; Factory-scoped sessions use Factory credentials. Use a session ID from the Factory session or work item tools.",
+@@ -90,7 +98,7 @@ function createFactorySessionTools(scope, deps) {
+ 			sessionId: z.string().trim().min(1).max(200),
+ 			modelId: z.string().trim().min(1).max(200).optional().describe("Omit to list usable models without switching.")
+ 		}).strict(),
+-		execute: async ({ sessionId, modelId }) => {
++		execute: async ({ sessionId, modelId: wantedModelId }) => {
+ 			const row = await deps.sessions.getBySessionId(sessionId);
+ 			if (!row || row.orgId !== scope.orgId || row.factoryProjectId !== scope.factoryProjectId || row.userId !== scope.userId) throw new Error("Session not found or not owned by you in this Factory.");
+ 			if (!scope.interactive && sessionId !== scope.sessionId && row.originSessionId !== scope.sessionId) throw new Error("Without a person in this turn, only this session and the side sessions it started can switch models.");
+@@ -105,11 +113,11 @@ function createFactorySessionTools(scope, deps) {
+ 			if (!threadId) throw new Error("Session has no conversation thread yet.");
+ 			const resourceId = (await messaging.controller.queryThreadById({ threadId }))?.resourceId ?? sessionId;
+ 			const catalog = await sessionModelCatalog(messaging.controller, sessionId, threadId, resourceId);
+-			if (modelId === void 0) return {
++			if (wantedModelId === void 0) return {
+ 				sessionId,
+ 				models: catalog.usable
+ 			};
+-			if (!catalog.usable.includes(modelId)) throw unrunnableModelError(modelId, catalog);
++			const modelId = runnableModel(wantedModelId, catalog);
+ 			const { live } = await messaging.controller.setThreadModel({
+ 				resourceId,
+ 				threadId,
+@@ -155,8 +163,7 @@ function createFactorySessionTools(scope, deps) {
+ 				const parentResourceId = parentThreadId ? (await messaging.controller.queryThreadById({ threadId: parentThreadId }))?.resourceId ?? scope.sessionId : scope.sessionId;
+ 				const catalog = await sessionModelCatalog(messaging.controller, scope.sessionId, parentThreadId ?? scope.threadId, parentResourceId);
+ 				const inherited = model ? null : await sessionModel(messaging.controller, deps.sessions, deps.workItems, scope.sessionId);
+-				const requestedModel = model ?? (inherited && catalog.usable.includes(inherited) ? inherited : void 0);
+-				if (requestedModel && !catalog.usable.includes(requestedModel)) throw unrunnableModelError(requestedModel, catalog);
++				const requestedModel = model ? runnableModel(model, catalog) : inherited && catalog.usable.includes(inherited) ? inherited : void 0;
+ 				const sessionId = globalThis.crypto.randomUUID();
+ 				const ensured = await ensureFactorySourceSession({
+ 					sourceControl,
+@@ -165,7 +172,7 @@ function createFactorySessionTools(scope, deps) {
+ 					sessionId,
+ 					branch: `${USER_SESSION_BRANCH_PREFIX}${sessionId}`,
+ 					attributeToUserId: scope.userId,
+-					...parent.projectRepositoryId ? { projectRepositoryId: parent.projectRepositoryId } : {},
++					...parent.projectRepositoryId ? { projectRepositoryId: parent.projectRepositoryId, parentSession: parent } : {},
+ 					visibility: parent.visibility,
+ 					origin: {
+ 						sessionId: scope.sessionId,

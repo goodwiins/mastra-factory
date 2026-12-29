@@ -2,7 +2,7 @@
  * Local entry for the factory: one person, this Mac, one local account.
  *
  * Based on Mastra's self-hosted template (Apache 2.0). Changed: email and
- * password instead of WorkOS, no GitHub App, and a local database file. start.sh gives it a home folder of its
+ * password instead of WorkOS, a GitHub App that only reads, and a local database file. start.sh gives it a home folder of its
  * own, so it finds no login, repository or job of this Mac's user.
  */
 import { join } from 'node:path';
@@ -12,7 +12,9 @@ import { Mastra } from '@mastra/core/mastra';
 import { createFactorySecretEncryption, MastraFactory } from '@mastra/factory';
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 
+import { Chats } from './chats.js';
 import { ClaudeCode } from './claude-code.js';
+import { ReadOnlyGithub } from './github-app.js';
 import { LockedSandbox } from './locked-sandbox.js';
 import { ReadOnlyLinear } from './linear.js';
 import { SweFactory } from './swe-factory.js';
@@ -28,17 +30,28 @@ const claude = new ClaudeCode({
   data,
   secret: setting('STATE_SECRET'),
   port: Number(process.env.CLAUDE_PORT ?? 4113),
-  projects: session => engine.projectsOf(session),
+  projects: session => engine.placesOf(session),
+  chats: { close: (...question) => chats.close(...question), status: () => chats.status() },
 });
 const engine: SweFactory = new SweFactory({
   data,
-  profiles: process.env.ENGINE_PROFILES,
-  dashboard: process.env.ENGINE_DASHBOARD,
   factories: [
     { name: 'NOUS', projects: ['nous'], linear: 'NOUS' },
     { name: 'SWE Factory', projects: ['swe-factory', 'swe-factory-app'], linear: 'SWE Factory' },
   ],
   folders: [
+    {
+      name: 'nous',
+      path: '~/development/RAG_system',
+      base: 'develop',
+      github: 'goodwiins/NOUS-Research-Assistant',
+    },
+    {
+      name: 'swe-factory',
+      path: '~/development/swe-factory',
+      base: 'main',
+      github: 'goodwiins/swe-factory',
+    },
     {
       name: 'swe-factory-app',
       path: '~/development/swe-factory-app',
@@ -56,7 +69,19 @@ const linear: ReadOnlyLinear[] = process.env.LINEAR_CLIENT_ID
       new ReadOnlyLinear({
         clientId: process.env.LINEAR_CLIENT_ID,
         clientSecret: setting('LINEAR_CLIENT_SECRET'),
-        engineIssues: () => engine.issues(),
+        taken: () => engine.issues(),
+      }),
+    ]
+  : [];
+// Present once connect-github.mjs has run.
+const github = process.env.GITHUB_APP_ID
+  ? [
+      new ReadOnlyGithub({
+        appId: process.env.GITHUB_APP_ID,
+        slug: setting('GITHUB_APP_SLUG'),
+        clientId: setting('GITHUB_APP_CLIENT_ID'),
+        clientSecret: setting('GITHUB_APP_CLIENT_SECRET'),
+        privateKey: setting('GITHUB_APP_PRIVATE_KEY'),
       }),
     ]
   : [];
@@ -71,8 +96,9 @@ export const factory = new MastraFactory({
     primary: { id: 'v1', key: Buffer.from(setting('ENCRYPTION_KEY'), 'base64') },
   }),
   storage,
-  integrations: [engine, ...linear],
+  integrations: [engine, ...linear, ...github],
   tools: engine.tools(),
+  boardEngine: context => engine.boardEngine(context),
   sandbox: new LockedSandbox({ data, projects: () => engine.projects() }),
   publicUrl: process.env.MASTRACODE_PUBLIC_URL,
   stateSecret: setting('STATE_SECRET'),
@@ -89,6 +115,9 @@ export const mastra = new Mastra({
   workflows: prepared.workflows,
 });
 
+// Before any chat is opened, so that none is missed.
+const chats: Chats = new Chats(Object.values(mastra.listAgentControllers()), session => engine.about(session), () => engine.reviewStatus());
+
 await factory.finalize();
 await claude.start();
-await engine.start(factory);
+await engine.start();

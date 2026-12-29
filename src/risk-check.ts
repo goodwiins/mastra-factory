@@ -1,9 +1,10 @@
 /** The table of commands and tool calls: which ask the owner, and which run. No `claude` is started. */
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
-import { userInfo } from 'node:os';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
 import { autoRisk, blockedReason, question, risk, visible } from './mastra/risk.js';
 
-const S = '/private/tmp/claude-501/s/377618959130/scratchpad/';
+// The temporary folder, by its real path: on a Mac the usual name is a link, and some checks compare paths.
+const S = realpathSync(tmpdir()) + '/';
 const path = mkdtempSync(S + 'made-up-project-'), data = mkdtempSync(S + 'claude-data-'), source = mkdtempSync(S + 'made-up-factory-');
 mkdirSync(path + '/src');
 writeFileSync(path + '/note.txt', 'x');
@@ -64,6 +65,8 @@ const commands: [boolean, string][] = [
   [RUN, 'echo "a; rm b" >> note.txt'], [RUN, 'mkdir -p src/new && touch src/new/a.ts'], [RUN, 'cp note.txt src/note.txt'], [RUN, 'mv src/a.ts src/b.ts'],
   [RUN, 'sed -i "" s/a/b/ note.txt'], [RUN, 'curl -s https://example.com/docs'], [RUN, 'curl -X POST http://localhost:3000/api -d x=1'], [RUN, 'echo done > /tmp/out.txt'],
   [RUN, 'for f in src/*.ts; do wc -l "$f"; done'], [RUN, 'gh pr view 12 --json title'], [RUN, 'gh pr list'], [RUN, 'gh api repos/o/r/pulls'], [RUN, 'kubectl get pods -n docs'],
+  [RUN, 'gh api repos/o/r/pulls --method GET'], [RUN, 'gh api repos/o/r/pulls --method=GET'], [RUN, 'gh api repos/o/r/pulls -X get'], [RUN, 'gh api -XGET repos/o/r/pulls'], [RUN, 'gh api -i repos/o/r/pulls'],
+  [RUN, 'gh api --method GET repos/o/r/pulls -f state=open'], [RUN, 'gh api repos/o/r/pulls -f state=open -XGET'], [RUN, 'gh api repos/o/r/pulls --field=state=open --method=GET'],
   [RUN, 'cat .env.example'], [RUN, 'cd src && ls && git status'], [RUN, 'npx eslint ./src/*.ts --fix'], [RUN, 'echo $((1 + 2)) # rm later'], [RUN, 'docker compose up -d'],
   [RUN, 'cat <<EOF > notes.md\nrm -rf / is dangerous\nEOF'], [RUN, 'git tag v1.0.0'], [RUN, 'git reset HEAD note.txt'], [RUN, 'psql -c "select 1"'],
   // Git and GitHub.
@@ -73,6 +76,10 @@ const commands: [boolean, string][] = [
   [ASK, 'git push origin :old'], [ASK, 'git -c core.sshCommand=evil fetch'], [ASK, 'git config core.hooksPath /tmp/x'], [ASK, 'git commit --no-verify -m x'],
   [ASK, 'git remote set-url origin https://x'], [ASK, 'git unknownalias'], [ASK, 'git restore note.txt'], [ASK, 'git stash drop'], [ASK, 'git rebase -i HEAD~3'],
   [ASK, 'gh pr merge 12'], [ASK, 'gh release create v1'], [ASK, 'gh pr create --fill'], [ASK, 'gh api -X DELETE repos/o/r'], [ASK, 'gh api repos/o/r/issues -f title=x'],
+  [ASK, 'gh api -XPUT repos/o/r/pulls/5/merge'], [ASK, 'gh api -XDELETE repos/o/r/git/refs/heads/x'], [ASK, 'gh api --method=PUT repos/o/r/pulls/5/merge'], [ASK, 'gh api repos/o/r/pulls/5/merge --method PUT'], [ASK, 'gh api repos/o/r/pulls/5/merge -X put'],
+  [ASK, 'gh api -iXPUT repos/o/r/pulls/5/merge'], [ASK, 'gh api -X=PUT repos/o/r/pulls/5/merge'], [ASK, 'gh api -X GET repos/o/r --method=DELETE'], [ASK, 'gh api -XGET -XDELETE repos/o/r'], [ASK, 'gh api repos/o/r --method'],
+  [ASK, 'gh api repos/o/r/issues -ftitle=x'], [ASK, 'gh api repos/o/r/issues -Ftitle=x'], [ASK, 'gh api repos/o/r/issues --field=title=x'], [ASK, 'gh api repos/o/r/issues --raw-field title=x'], [ASK, 'gh api repos/o/r/issues --input=a.json'], [ASK, 'gh api repos/o/r/issues -if title=x'],
+  [ASK, 'gh api repos/o/r/issues -f title=x -H --method=GET'], [ASK, 'gh api repos/o/r/issues -f -XGET'], [ASK, 'gh api graphql --method GET'],
   [ASK, 'gh auth token'], [ASK, 'gh repo delete o/r --yes'],
   // Deleting.
   [ASK, 'rm note.txt'], [ASK, 'rm -rf node_modules'], [ASK, 'ls && rm note.txt'], [ASK, 'ls || rm note.txt'], [ASK, 'ls | xargs rm'], [ASK, 'echo "$(rm note.txt)"'],
@@ -99,6 +106,19 @@ const commands: [boolean, string][] = [
   [ASK, '$CMD note.txt'], [ASK, '"$(echo rm)" note.txt'], [ASK, "$'\\x72m' note.txt"], [ASK, 'bash <<< "rm note.txt"'], [ASK, 'source ./x.sh'], [ASK, 'echo "unclosed'], [ASK, 'osascript -e "x"'],
   [ASK, 'cat <<EOF\n$(rm note.txt)\nEOF'], [ASK, 'alias ls=rm'], [ASK, 'echo ls | bash'], [ASK, 'xargs -I{} sh -c "{}" < list'], [ASK, 'ls\r\nrm note.txt'], [ASK, 'ls &\nrm note.txt'],
 ];
+// GraphQL: one query written out in full only reads. Anything else is asked about.
+const ql = 'query { repository(owner:"o",name:"r"){pullRequest(number:1){reviewThreads(first:100){nodes{isResolved path}}}}}';
+const graphql = 'gh api graphql';
+commands.push(
+  [RUN, `${graphql} -f query='${ql}'`], [RUN, `${graphql} -f query='${ql}' --jq '.data.repository'`], [RUN, `${graphql} --paginate -f query='${ql}' -q .data`], [RUN, `${graphql} --raw-field=query='${ql}'`],
+  [RUN, `${graphql} -f query='{viewer{login}}'`], [RUN, `${graphql} -F n=5 -f o=a -f query='query($o:String!,$n:Int!){repository(owner:$o,name:"r"){pullRequest(number:$n){title}}}'`],
+  [RUN, `cd ${path}; gh pr checks 5; gh pr view 5 --json reviews,comments --jq '(.reviews[]|{a:.author.login})'; ${graphql} -f query='${ql}'`],
+  [ASK, graphql], [ASK, `${graphql} -f query='mutation { x }'`], [ASK, `${graphql} -f query='query A{viewer{login}} mutation B{x}'`], [ASK, `${graphql} -f query='#x\nmutation{x}'`],
+  [ASK, `${graphql} -f query='${ql}' -f operationName=B`], [ASK, `${graphql} -f query='${ql}' -f query='mutation{x}'`], [ASK, `${graphql} -f query='${ql}' -fquery='mutation{x}'`], [ASK, `${graphql} -f 'query[]=${ql}'`],
+  [ASK, `${graphql} -f query="$Q"`], [ASK, `${graphql} -f query="query { $(cat q) }"`], [ASK, `${graphql} -f query="query { \${Q} }"`], [ASK, `${graphql} -F query=@q.graphql`], [ASK, `${graphql} -f query='${ql}' -F body=@.env`],
+  [ASK, `${graphql} -f query='${ql}' --input q.json`], [ASK, `${graphql} -f query='${ql}' -H 'X-A: b'`], [ASK, `${graphql} -f query='${ql}' --hostname example.com`], [ASK, `${graphql} -f query='${ql}' -X DELETE`], [ASK, `${graphql} -f query='${ql}' $MORE`],
+  [ASK, `${graphql} repos/o/r/issues -f query='${ql}'`], [ASK, `gh api repos/o/r/issues -f query='${ql}'`], [ASK, `${graphql} -f query='${ql}'; gh pr merge 5`], [ASK, `${graphql} -f query='${ql}' && rm note.txt`],
+);
 // The nine questions of the first real full-access chat, then the hard cases around the two rules they led to.
 const py = `${path}/backend/.venv/bin/python`;
 commands.push(
@@ -247,6 +267,7 @@ const inAuto: [string, string, Record<string, unknown>][] = [
     [OWN, 'xargs -I{} git push origin {} < $S/list'], [OWN, 'find $S/x -exec git push \\;'], [OWN, 'echo "git push" | sh'], [OWN, 'python3 -c "print(1)"; gh pr merge 5'], [OWN, 'claude -p "git push it"'], [OWN, 'eval "$C"; C="gh pr -R a/b create"'],
     [OWN, 'env -u FOO git push $X/y'], [OWN, 'timeout -s KILL 5 git push'], [OWN, 'rtk bypass git push $X/y'], [OWN, `cat > /tmp/r.sh <<'EOF'\ngit push\nEOF\nrm a.txt; bash /tmp/r.sh`], [OWN, `echo 'git push' > r.sh; rm a.txt; ./r.sh`], [OWN, `sed '1e git push' $S/x`],
     [OWN, `python3 -c "gh -R a/b pr create"`], [OWN, `python3 -c "gh api repos/a/b/issues -ftitle=x"`], [OWN, `python3 -c "gh api repos/a/b -XDELETE"`], [OWN, 'echo "git push" >> $S/r.sh; bash $S/r.sh'], [OWN, 'export C="git push"; $C'],
+    [AUTO, `${graphql} -f query='${ql}'`], [OWN, `${graphql} -f query='mutation { x }'`],
     [OWN, `git submodule foreach 'git push'`], [OWN, 'python3 -c "gh api graphql"'], [OWN, 'python3 -c "gh auth token"'],
     [OWN, 'git push origin main'], [OWN, 'git add -A && git commit -m x && git push'], [OWN, 'rm note.txt; git push -u origin work'], [OWN, 'gh pr create --draft --title x --body y'], [OWN, 'gh pr merge 5'],
     [OWN, 'gh api -X POST repos/a/b/pulls'], [OWN, 'npm publish'], [OWN, 'docker push a/b'], [OWN, 'sh -c "git push"'], [OWN, `python3 -c "import subprocess; subprocess.run(['git','push'])"`],
@@ -266,6 +287,29 @@ for (const [want, tool, input] of inAuto) {
   const found = autoRisk(tool, input, where());
   const got = !found ? AUTO : 'ask' in found ? OWN : TIP;
   if (got !== want) (failed++, console.log('FAIL auto', want, 'but', got, '|', input.command ?? tool, '|', JSON.stringify(found)?.slice(0, 160)));
+}
+
+// A chat with its own copy, which lies inside the owner's main folder, beside the copy of another session.
+const copy = path + '/.claude/worktrees/factory-mine', others = path + '/.claude/worktrees/factory-other';
+for (const folder of [copy + '/src', others]) mkdirSync(folder, { recursive: true });
+const inCopy: [string, string, Record<string, unknown>][] = [
+  [AUTO, 'Write', { file_path: copy + '/src/a.ts' }], [AUTO, 'Read', { file_path: path + '/src/a.ts' }],
+  [TIP, 'Write', { file_path: path + '/src/a.ts' }], [TIP, 'Edit', { file_path: others + '/x.ts' }], [TIP, 'Write', { file_path: '../../../src/a.ts' }],
+  [OWN, 'Edit', { file_path: copy + '/.claude/settings.json' }], [TIP, 'Edit', { file_path: path + '/.claude/settings.json' }], [TIP, 'Write', { file_path: path + '/.env' }],
+  ...([
+    [TIP, `rm ${path}/note.txt`], [TIP, `cd ${path} && rm note.txt`], [TIP, `rm -rf ${others}`], [TIP, `rm ${path}/.env`], [TIP, `mv ${path}/note.txt .`], [TIP, `cp src/a.ts ${path}/src/a.ts`],
+    [TIP, `sed -i '' 's/a/b/' ${path}/src/a.ts`], [TIP, `echo x | tee ${path}/note.txt`], [TIP, `echo x > ${path}/.env`], [TIP, `git --git-dir=${path}/.git --work-tree=${path} checkout main`],
+    [AUTO, `cp ${path}/note.txt .`], [AUTO, 'rm src/a.ts'], [AUTO, `rm ${copy}/src/a.ts`], [AUTO, `sed -n 1,5p ${path}/src/a.ts`], [AUTO, `cat ${path}/note.txt`], [AUTO, "sed -i '' 's/a/b/' src/a.ts"],
+    [AUTO, `${path}/backend/.venv/bin/python -m pytest`], [OWN, `rm ${path}/note.txt; git push origin work`],
+    [AUTO, 'git status'], [AUTO, 'git commit -m x'], [AUTO, 'git checkout --detach origin/main'], [AUTO, `git -C ${path} log -3`], [AUTO, `git -C ${path} worktree list`], [AUTO, `cd ${path} && git diff`],
+    [TIP, `git -C ${path} checkout main`], [TIP, `cd ${path} && git checkout main`], [TIP, `cd ${path} && git stash`], [TIP, `git -C ${others} commit -m x`], [TIP, `echo x > ${path}/src/a.ts`],
+    [OWN, 'git push origin work'], [OWN, `git -C ${path} push origin main`],
+  ] as const).map(([want, command]) => [want, 'Bash', { command }] as [string, string, Record<string, unknown>]),
+];
+for (const [want, tool, input] of inCopy) {
+  const found = autoRisk(tool, input, { cwd: copy, folders: [copy], main: [path], data, source });
+  const got = !found ? AUTO : 'ask' in found ? OWN : TIP;
+  if (got !== want) (failed++, console.log('FAIL copy', want, 'but', got, '|', input.command ?? input.file_path, '|', JSON.stringify(found)?.slice(0, 160)));
 }
 
 // The question shows hidden characters, line breaks and shortening, and marks Claude's words.

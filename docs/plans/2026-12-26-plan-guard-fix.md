@@ -8,7 +8,28 @@
 
 **Tech Stack:** Python 3.9, standard library only. `payload/factory/bin/gh-guard`, `payload/factory/lib/gate_integrity.py`, tests in `payload/factory/tests/test_guard.py`.
 
-**Status:** Planned. Nothing is changed yet.
+**Status (2026-12-27):** Part 1 and a second round of fixes are in pull request 255 on the engine repository, as version 0.2.212, merged on 2026-12-27 at 01:47. The plugin on this Mac is still 0.2.211. Two review bots then found gaps in the new code: import folders reached through links, `..` or a module that changes `Path`; a saved output that is a link; and a renamed copy of a large shell. Those are fixed and pushed as commit `0ac5b05`. The next review found two more: imports written in an unusual way, and a program name in a variable that a hidden command changes. A third, older one: a `#` or `<<` that is only text (in arithmetic, quotes or a comment) hid the rest of the call. All three are fixed in pull request 257 (commit `e7f8fc6`, version 0.2.213), not merged. It is a new pull request because 255 was merged before them. Found on the way, older, not fixed: text in quotes that looks like a substitution can hide a command after it. The number of real commands still blocked stays at 13. Part 2 was built, attacked and measured in throwaway copies. The recommendation is to leave it out.
+
+**Result on the day's real blocks (40 commands asked again, none of them run):**
+
+| Guard | Still blocked |
+|---|---|
+| Version 0.2.211 | 38 |
+| Part 1 | 26 |
+| Part 1 and the second round | 13 |
+| Part 1 and a safe Part 2 | 23 |
+
+**Why Part 2 is left out:** the first version, as planned below, cleared more blocks, but a review found many commands that it let through and the old guard stopped, such as a downloaded script that is run at once. The version that closes those clears only 3 more blocks. Most of what stays blocked either writes a file and runs it in one command, which works in two commands, or names `gh`, a push or a download next to a file that the guard cannot read.
+
+**Second round (the commands that Part 1 still blocked):** the guard now reads a program kept in a variable (`B=…/bin; $B/python x.py`), a plain `sed` before a script run, an import folder worked out from `__file__`, a JavaScript helper that only passes its words on, a saved output read beside other commands, and `gh` output sent to `/dev/null`.
+
+**What stays blocked, on purpose (13 of 40):** a file that is written and run in the same command, input used as code, a script or test in a folder made by the same command, a Python helper that passes its words to `git`, the factory helper run together with `set`, `gh pr edit` on a factory pull request, a saved output read through a folder variable in a longer command, and a list called `F`. Most of these work as two commands. For the list, any name other than `F` works.
+
+**Left out after a check:** the zsh list fix (Task 4). It cleared none of the 40 commands, because another rule still stops them. It also let through commands that the old guard stopped only because their variable was called `F`.
+
+**Correction to "It gives up no protection" below:** the first build of Part 1 did give some up. The review found five gaps, and they are closed and tested. Commands that newly pass were compared with the same commands written out, which the old guard already allows.
+
+**Older gaps, not made or fixed by this work:** a script named through the working folder (`python3 $PWD/x.py`) is not read, a script changed by `sed -i` on `*.py` can run in the same command, and a list with any name other than `F` can hide a command from the guard. They need their own change.
 
 ---
 

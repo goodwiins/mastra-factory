@@ -20,7 +20,7 @@ const PUSH_FORCE = /^(-f|--force|--force-with-lease(=.*)?|--force-if-includes)$/
 /** The branches that cards work on. */
 const CARD_BRANCH = /^factory\/(issue|pr|linear|jira|incidentio|gitlab|item)-[A-Za-z0-9][\w.-]*$/;
 /** Text that looks like a key or password. A wrong hit only means that the owner is asked. */
-const KEYS =
+export const KEYS =
   /-----BEGIN [A-Z ]*PRIVATE KEY|\b(AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_\w{30,}|\bgithub_pat_\w{30,}|\bglpat-[\w-]{20,}|\bsk-[\w-]{20,}|\b[rs]k_live_\w{16,}|\bxox[abeoprs]-[\w-]{10,}|\bAIza[\w-]{30,}|\bdop_v1_\w{30,}|\blin_(api|oauth)_\w{20,}|\bnpm_\w{30,}|\bhf_\w{30,}|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.|:\/\/[^\s:/@'"]+:[^\s:/@'"]{6,}@(?!(?:localhost|127\.0\.0\.1|\[::1\]|db|postgres|redis)(?=[:/\s'"]|$))|(passw(or)?d|passwd|secret|token|api_?key|access_?key|credentials?)["']?\s*[:=]\s*["'][^\s"']{12,}["']/i;
 const UNKNOWN = 'The factory could not work out what this sends, so only allow it if the command itself makes that clear.';
 
