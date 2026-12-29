@@ -170,6 +170,8 @@ The command prints PASS or FAIL for each check, and ends with an error when one 
 
 The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
 
+`patches` holds changes to Mastra's own code, which `pnpm install` applies. The one for `@mastra/factory` lets a chat start side sessions when its repository is no longer in the factory's environment, and finds a model that is named without its provider. It is for one version only. When you upgrade, make it again for the new version, or remove it when `npm run checks -- side-session` passes without it.
+
 ## Scripts
 
 | Script | What it does |
