@@ -6,8 +6,9 @@
 # A chat has a folder in `sandboxes`, its lock file in `locks` and the commits it pushed in `outbox`. The rules:
 # 1. The chat was deleted, and nothing of it was touched for a day: all three go.
 # 2. The chat still exists, but it is on no card that is being worked on, and neither the chat nor its folder was
-#    touched for 14 days (or the days you give): its folder and lock go. What it pushed stays. You can still open the
-#    chat, and it should get a fresh copy of the project, but changes that it never pushed are lost.
+#    touched for 14 days (or the days you give): its folder and lock go. You can still open the chat, and it should
+#    get a fresh copy of the project, but changes that it never pushed are lost.
+#    A chat that pushed something keeps its folder: a fresh copy would not have those commits and could not push.
 #    A running factory can still hold the folder, so this happens only while it is stopped.
 # Everything else stays, and so does everything when the chats cannot be read. Keys, the database, settings,
 # reviews and backups are never touched. Logs over 10 MB are shortened by login/rotate-logs.sh.
@@ -61,6 +62,8 @@ kept=0
 touched() { find "$@" -mtime -"$age" -print -quit 2>/dev/null | grep -q .; }
 size() { du -sk "$@" 2>/dev/null | awk '{ sum += $1 } END { print sum + 0 }'; }
 show() { awk -v k="$1" 'BEGIN { if (k > 1048576) printf "%.1f GB", k / 1048576; else if (k > 1024) printf "%.0f MB", k / 1024; else printf "%d KB", k }'; }
+# Git can move the names of branches from their own files into packed-refs.
+pushed() { [ -n "$(find "$data/outbox/$1" -type f \( -path '*/refs/heads/*' -o -name packed-refs \) -print -quit 2>/dev/null)" ]; }
 remove() {
     # Some tools make folders read-only.
     for path in "$@"; do rm -rf "$path" 2>/dev/null || { chmod -R u+w "$path"; rm -rf "$path"; }; done
@@ -83,6 +86,7 @@ while IFS= read -r id; do
     elif grep -qF "$data/sandboxes/$id" "$work/used"; then why="a program works in it"
     elif [ -z "$gone" ] && grep -qxF "$id" "$work/working"; then why="its card is being worked on"
     elif [ -z "$gone" ] && grep -qxF "$id" "$work/recent"; then why="the chat was used in the last $days days"
+    elif [ -z "$gone" ] && pushed "$id"; then why="it pushed commits, which a fresh copy would not have"
     elif touched "${parts[@]}"; then why="touched in the last $age day(s)"
     fi
     if [ "$why" ]; then kept=$((kept + 1)); echo "Keep    $id: $why."; continue; fi

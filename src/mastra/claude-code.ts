@@ -349,14 +349,16 @@ class Run {
       // Its last words wait for Mastra's next request, which brings the end of the late question.
       this.#over = true;
       clearInterval(this.#beat);
+      // That request may never come, for example because the chat was deleted.
+      clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => this.#expire(), this.wait);
       this.closed(true);
     });
   }
 
-  /** The longest wait for Mastra is over. Words that a late question holds back are kept for its answer. */
+  /** The longest wait for Mastra is over. Words that a late question holds back are kept once more as long, for its answer. */
   #expire() {
-    if (!this.calls.some(({ late }) => late)) return this.stop();
-    if (this.#over) return;
+    if (this.#over || !this.calls.some(({ late }) => late)) return this.stop();
     this.#finished = true;
     this.#tell(reply => {
       reply.write('content', '\n\nClaude Code was stopped here, because the question above stayed open for too long.');
@@ -434,7 +436,7 @@ class Run {
   }
 }
 
-type Chats = { close: (session: string, call: string, words: string) => Promise<boolean>; status: () => Promise<ChatLine[]> };
+type Chats = { close: (session: string, call: string, words: string) => Promise<boolean | 'gone'>; status: () => Promise<ChatLine[]> };
 
 /** The session's id, which starts the id of each of its chats. */
 const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
@@ -794,7 +796,9 @@ export class ClaudeCode {
       if (!asked.sent) return run.drop(asked);
       const closing = run.session && this.#chats ? this.#chats.close(run.session, asked.id, CLOSED) : Promise.resolve(false);
       void closing.catch(() => false).then(done => {
-        if (!done) console.warn('[claude-code] A question whose time is over could not be closed in its chat. What Claude Code says is kept until it is answered.');
+        // Nobody can answer in a chat that was deleted, so nothing is kept for it.
+        if (done === 'gone') run.stop();
+        else if (!done) console.warn('[claude-code] A question whose time is over could not be closed in its chat. What Claude Code says is kept for a while, in case it is answered.');
       });
     }, Math.max(0, wait - Math.min(15_000, wait / 10) - (Date.now() - began)));
     res.on('close', () => run.drop(asked));

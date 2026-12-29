@@ -105,7 +105,7 @@ async function ask(port: number, order = 'go') {
 
 /** Part one: this file plays Mastra. */
 const closed: { session: string; call: string; words: string }[] = [];
-let closes = true;
+let closes: boolean | 'gone' = true;
 const data = await connector(4413, {
   close: async (session, call, words) => (closed.push({ session, call, words }), closes),
   status: async () => [{ kind: 'question', since: 1_000_000, title: 'A card\n\u001b[31mwith tricks', session: 'x' }],
@@ -148,6 +148,19 @@ const four = await ask(4413);
 const text = await (await status(look)).text();
 ok('the status names titles, on one line each and without control characters', /^factory\t1\t1\n/.test(text) && text.includes('question\t1000\tA card [31mwith tricks\n') && /\nagent\t\d+\t/.test(text) && !text.includes('\u001b'), text);
 await four.answer('Deny');
+
+/** Runs that nobody comes back for. */
+const listed = async () => Number((await (await status(look)).text()).split('\t')[1]);
+closes = 'gone';
+await ask(4413);
+await sleep(WAIT + 1_500);
+ok('a run whose chat was deleted is not listed after the limit', (await listed()) === 0, await listed());
+closes = false;
+await ask(4413);
+await sleep(WAIT + 1_500);
+ok('a run that waits for a late answer is listed', (await listed()) === 1, await listed());
+await sleep(HOLD + 1_000);
+ok('but not for ever', (await listed()) === 0, await listed());
 
 /** Part two: Mastra's own chat, with this connector as its model. */
 const session = randomUUID(), real = project();
