@@ -26,10 +26,22 @@ async function all(sourceId: string, path: string, most: number, get: typeof rea
   return found;
 }
 
+const named = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+const positive = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+
 function names(files: Raw[]) {
-  if (!Array.isArray(files) || files.some(file => !file || typeof file.filename !== 'string' || !file.filename ||
-    (file.previous_filename != null && (typeof file.previous_filename !== 'string' || !file.previous_filename)))) return undefined;
-  return files.flatMap(file => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]) as string[];
+  if (!Array.isArray(files)) return undefined;
+  const seen = new Set<string>(), paths: string[] = [];
+  for (const file of files) {
+    if (!named(file?.filename) || seen.has(file.filename)) return undefined;
+    seen.add(file.filename);
+    paths.push(file.filename);
+    if (file.status === 'renamed' || file.previous_filename != null) {
+      if (!named(file.previous_filename) || file.previous_filename === file.filename) return undefined;
+      paths.push(file.previous_filename);
+    }
+  }
+  return paths;
 }
 
 /** A later approval must come from the same person. Deleted accounts have no shared identity. */
@@ -42,8 +54,9 @@ function objections(reviews?: Raw[]) {
     if (state === 'COMMENTED' || state === 'PENDING') continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(state)) return undefined;
     const user = review.user;
-    const login = typeof user?.login === 'string' ? user.login.trim() : '';
-    const key = Number.isSafeInteger(user?.id) && user.id > 0 ? `id:${user.id}` : login.toLowerCase();
+    if (user?.id !== undefined && !positive(user.id)) return undefined;
+    const login = named(user?.login) ? user.login.trim() : '';
+    const key = user?.id ? `id:${user.id}` : login && `login:${login.toLowerCase()}`;
     if (state === 'CHANGES_REQUESTED') {
       if (key) open.set(key, login || 'someone');
       else anonymous = true;
@@ -83,23 +96,25 @@ export async function mergeFacts(sourceId: string, number: string, get = read): 
   ]);
   if (files && files.length === raw.changed_files) facts.files = names(files);
   // A count of zero without the corresponding array is still an incomplete response.
-  const complete = (page: Raw | null, key: string): Raw[] => {
+  const complete = (page: Raw | null, key: string, valid: (row: Raw) => boolean): Raw[] => {
     const rows = page?.[key];
-    if (Array.isArray(rows) && rows.length === page?.total_count && rows.every(one => one && typeof one === 'object')) return rows;
+    if (Array.isArray(rows) && rows.length === page?.total_count && rows.every(one => one && valid(one))) return rows;
     facts.checks.push({ name: `incomplete ${key}`, state: 'pending' });
     return [];
   };
-  const checks = complete(runs, 'check_runs'), states = complete(status, 'statuses');
+  const checks = complete(runs, 'check_runs', check =>
+    positive(check.id) && named(check.name) && (check.app == null || positive(check.app.id)));
+  const states = complete(status, 'statuses', check => named(check.context));
   for (const check of checks) {
     if (!replaced(check as Check, checks as Check[])) facts.checks.push({ name: check.name, state: check.status === 'completed' ? judge(check.conclusion) : 'pending' });
   }
   for (const check of states) facts.checks.push({ name: check.context, state: judge(check.state) });
   // Jobs that wait for another job are in no list yet, so each workflow has to be done as a whole.
-  const flows = complete(workflows, 'workflow_runs');
+  const flows = complete(workflows, 'workflow_runs', flow => positive(flow.id) && positive(flow.run_attempt));
   for (const flow of flows) {
     // A rerun supersedes an earlier attempt of that run only. Different events
     // may share a workflow name and a commit, and must count independently.
-    if (flow.id != null && flows.some(other => other.id === flow.id && other.run_attempt > flow.run_attempt)) continue;
+    if (flows.some(other => other.id === flow.id && other.run_attempt > flow.run_attempt)) continue;
     const state = flow.status === 'completed' ? judge(flow.conclusion) : 'pending';
     // A workflow alone cannot replace the requirement for a reported check.
     if (state !== 'green') facts.checks.push({ name: flow.name ?? 'workflow', state });

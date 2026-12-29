@@ -29,7 +29,7 @@ export const ANSWER = form;
 const saved = z.strictObject({
   commitId: z.string().regex(/^[0-9a-f]{40}$/),
   at: z.iso.datetime({ offset: true }),
-  model: z.string(),
+  model: z.string().trim().min(1),
   verdict: z.enum(['approved', 'changes-requested']),
   ...content,
   /** Whether a reviewer here was given the findings. */
@@ -61,7 +61,7 @@ export function opinion(commitId: string, model: string, answer: unknown): Opini
   const { read_everything, summary, findings } = parsed.data;
   // No findings from a reviewer that could not read the change say nothing.
   if (read_everything !== true) throw new Error(`The change could not be read in full. ${summary}`);
-  return { commitId, at: new Date().toISOString(), model, verdict: verdict(findings), summary, findings };
+  return saved.parse({ commitId, at: new Date().toISOString(), model, verdict: verdict(findings), summary, findings });
 }
 
 /** The findings as text for a reviewer, a builder or the owner. */

@@ -1,5 +1,5 @@
 /** Checks when an approved pull request is merged. Everything is made up: no network, no GitHub, no real data. */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -168,6 +168,28 @@ for (const [point, expected] of [
 }
 
 turn('{"mode":"on"}');
+const restarted: string[] = [];
+let switched = false;
+const toggle = new Merger({
+  data, reviews: reviews('6'), commit: async () => commit, facts: async () => good,
+  owner: async () => {
+    if (!switched) {
+      switched = true;
+      for (const mode of ['off', 'on']) {
+        writeFileSync(join(data, 'merge.json.new'), JSON.stringify({ mode }));
+        renameSync(join(data, 'merge.json.new'), join(data, 'merge.json'));
+      }
+    }
+    return 'owner';
+  },
+  second: async () => { restarted.push('review'); return { state: 'approved' } as any; },
+  ready: async () => {}, merge: async () => { restarted.push('merge'); },
+});
+await toggle.round();
+ok('an off and on switch cancels the old round', restarted.length === 0, restarted);
+await toggle.round();
+ok('a new round can use the new setting', restarted.join() === 'review,merge', restarted);
+
 let requests = 0, merges = 0;
 const unavailable = new Merger({
   data, reviews: reviews('8'), commit: async () => commit, facts: async () => ++requests === 1 ? undefined : good,

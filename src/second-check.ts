@@ -131,6 +131,11 @@ for (const [reason, saved] of [
 }
 writeFileSync(cache, JSON.stringify([clear]));
 ok('a repaired opinion can be read immediately', (await second.about(id[0], '3', commit)).state === 'approved');
+for (const [number, model] of [['5', undefined], ['6', '   ']] as const) {
+  const invalid = new SecondReviews(data, async () => ({ model: model as string, answer: { ...all, findings: [] } }));
+  const result = await invalid.about(id[0], number, commit);
+  ok('an unnamed reviewer cannot approve even the first time', result.state === 'failed' && !invalid.list(id[0], number).length, result.state);
+}
 
 // What it means for a merge.
 const good: MergeFacts = { repositoryId: 1, open: true, draft: false, own: true, author: 'owner', title: 't', body: '', labels: [], headSha: commit, state: 'clean', files: ['a.py'], checks: [{ name: 'T', state: 'green' }], objections: [], moved: [] };

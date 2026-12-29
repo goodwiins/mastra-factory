@@ -9,7 +9,7 @@
  * It is off until the data folder's merge.json says otherwise: `try` only logs what it would do, `on` does it.
  * `./merge.sh` shows and changes that.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -74,7 +74,8 @@ export const judge = (result: unknown): MergeFacts['checks'][number]['state'] =>
 
 /** A cancelled check does not count when the same one ran again later. */
 export const replaced = (check: Check, checks: Check[]) =>
-  check.conclusion === 'cancelled' && checks.some(({ name, app, id }) => name === check.name && app?.id === check.app?.id && id > check.id);
+  check.conclusion === 'cancelled' && check.app != null &&
+  checks.some(({ name, app, id }) => name === check.name && app?.id === check.app?.id && id > check.id);
 
 /** What to do with an approved pull request. Anything unclear waits. */
 export function decide(facts: MergeFacts, commit: string, owner: string): Answer {
@@ -125,6 +126,24 @@ export function mergeMode(data: string): 'off' | 'try' | 'on' {
   }
 }
 
+/** merge.sh replaces the settings file. A round interrupted by off must stay stopped even after on. */
+export function mergeSetting(data: string) {
+  const path = join(data, 'merge.json');
+  const revision = () => {
+    try {
+      const { dev, ino, ctimeNs, mtimeNs } = statSync(path, { bigint: true });
+      return `${dev}:${ino}:${ctimeNs}:${mtimeNs}`;
+    } catch {
+      return undefined;
+    }
+  };
+  const initial = revision();
+  if (!initial) return;
+  const mode = mergeMode(data);
+  if (mode === 'off') return;
+  return { mode, current: () => revision() === initial };
+}
+
 export class Merger {
   readonly #options: MergeOptions;
   /** What was last said about each pull request, so that the log has each thing once. */
@@ -140,10 +159,6 @@ export class Merger {
     this.#options = options;
   }
 
-  get mode() {
-    return mergeMode(this.#options.data);
-  }
-
   #say(name: string, text: string) {
     if (this.#said.get(name) === text) return;
     this.#said.set(name, text);
@@ -156,20 +171,21 @@ export class Merger {
   async round() {
     if (this.#busy) return;
     // Never upgrade a trial in flight. A changed setting starts with a fresh round.
-    const mode = this.mode;
-    if (mode === 'off') return;
+    const setting = mergeSetting(this.#options.data);
+    if (!setting) return;
+    const { mode, current } = setting;
     this.#busy = true;
     try {
       const { reviews, commit, facts: read, owner, ready, merge, second } = this.#options;
       const all = reviews.approved().map(one => ({ ...one, name: `${one.sourceId}#${one.pullRequestId}` }));
       all.sort((a, b) => (this.#failed.get(a.name) ?? 0) - (this.#failed.get(b.name) ?? 0));
       for (const { sourceId, pullRequestId, verdicts, name } of all) {
-        if (this.mode !== mode) return;
+        if (!current()) return;
         if (Date.now() - (this.#closed.get(name) ?? 0) < AGAIN) continue;
         let merging = false;
         try {
           const facts = await read(sourceId, pullRequestId);
-          if (this.mode !== mode) return;
+          if (!current()) return;
           if (!facts) {
             this.#say(name, 'waits: GitHub did not return the pull request.');
             continue;
@@ -182,17 +198,17 @@ export class Merger {
           const externalId = `github:${facts.repositoryId}:pull-request:${pullRequestId}`;
           const unchanged = () => isDeepStrictEqual(verdicts, reviews.verdicts({ sourceId, pullRequestId }));
           const commitId = unchanged() && await commit(externalId, verdicts);
-          if (this.mode !== mode) return;
+          if (!current()) return;
           if (!commitId) {
             this.#say(name, 'waits: No approval by the reviewer counts now, or someone still works on it.');
             continue;
           }
           let { act, why } = decide(facts, commitId, await owner());
-          if (this.mode !== mode) return;
+          if (!current()) return;
           // Asked also when the merge waits for the owner anyway: both opinions help with that decision.
           if (facts.headSha.toLowerCase() === commitId.toLowerCase()) {
             const other = agreed(await second(sourceId, pullRequestId, commitId));
-            if (this.mode !== mode) return;
+            if (!current()) return;
             if (other && (act === 'ready' || act === 'merge')) ({ act, why } = other);
             else if (act === 'owner') why += other ? ` ${other.why}` : ' Both reviewers approved it.';
           }
@@ -205,7 +221,7 @@ export class Merger {
             this.#say(name, 'waits: The review changed or a run started during this round.');
             continue;
           }
-          if (this.mode !== mode) return;
+          if (!current()) return;
           if (mode === 'try') {
             this.#say(name, act === 'ready' ? 'would be marked ready, then merged' : `would be merged at ${commitId}`);
             continue;
