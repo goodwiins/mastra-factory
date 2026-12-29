@@ -4,7 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { copyFor, sweep } from './mastra/worktree.js';
+import * as copies from './mastra/worktree.js';
+
+const FIRST = 'first factory', SECOND = 'second factory';
+const copyFor = (project: copies.Source, session: { id: string; branch: string }, factory = FIRST) => copies.copyFor(project, session, factory);
+const sweep = (project: copies.Source, live: (what: { session: string; branch?: string }) => Promise<boolean>, factory = FIRST) => copies.sweep(project, live, factory);
 
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'factory-worktree-')));
 const main = join(temp, 'made up'), project = { name: 'made', path: main, base: 'main' };
@@ -112,6 +116,29 @@ try {
   rmSync(inner, { recursive: true });
   assert.deepEqual(await sweep(project, ended), [ten]);
   console.log('PASS a copy stays while another worktree lies inside it');
+
+  // A second factory on this Mac has a database of its own, so it knows none of the first one's sessions. Both work on the same projects.
+  const mine = await copyFor(project, { id: id(11), branch: 'factory/item-11' });
+  const theirs = await copyFor(project, { id: id(12), branch: 'factory/item-12' }, SECOND);
+  // The second one also has the first one's session, as after a copy of the data folder.
+  assert.equal(await copyFor(project, { id: id(11), branch: 'factory/item-11' }, SECOND), mine);
+  const others = async ({ session }: { session: string }) => ![11, 12, 13].map(id).includes(session);
+  assert.deepEqual(await sweep(project, others, SECOND), [theirs]);
+  assert(existsSync(mine));
+  assert.equal(git(mine, 'status', '--porcelain'), '');
+  assert.deepEqual(await sweep(project, others), [mine]);
+  console.log('PASS a factory never removes the copy that another factory made');
+
+  const before = await copyFor(project, { id: id(13), branch: 'factory/item-13' });
+  const note = join(git(before, 'rev-parse', '--absolute-git-dir'), 'made-by-factory');
+  rmSync(note);
+  assert.deepEqual(await sweep(project, others, SECOND), []);
+  assert.deepEqual(await sweep(project, others), []);
+  assert(existsSync(before));
+  assert.deepEqual(await sweep(project, async () => true), []);
+  assert.deepEqual(await sweep(project, others, SECOND), []);
+  assert.deepEqual(await sweep(project, others), [before]);
+  console.log('PASS a copy that does not say who made it stays, until the factory that has its session takes it over');
 
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');

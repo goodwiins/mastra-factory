@@ -344,7 +344,7 @@ export class SweFactory implements FactoryIntegration {
       (await this.projectsOf(sessionId)).map(async (project, index) => {
         // The session's base branch is one of its own project. Another project starts from its own.
         const base = (index ? undefined : session.baseBranch) ?? project.base;
-        const path = await copyFor(project, { id: sessionId, branch: session.branch, base });
+        const path = await copyFor(project, { id: sessionId, branch: session.branch, base }, realpathSync(this.#data));
         return { ...project, base, path, main: project.path };
       }),
     );
@@ -365,7 +365,7 @@ export class SweFactory implements FactoryIntegration {
     };
     for (const project of this.projects()) {
       try {
-        for (const path of await sweep(project, live)) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
+        for (const path of await sweep(project, live, realpathSync(this.#data))) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
       } catch (error) {
         console.warn(`[swe-factory] Could not look for old copies of ${project.name}: ${error instanceof Error ? error.message : error}`);
       }
