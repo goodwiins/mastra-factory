@@ -36,7 +36,7 @@ const EVERY = 5 * 60_000;
 const PATIENCE = 20_000;
 const LONGEST = 120_000;
 /** The author of every commit made in a session. */
-const AUTHOR: Record<string, string> = { 'user.name': 'Mastra Code', 'user.email': 'mastra-code@users.noreply.github.com' };
+export const AUTHOR: Record<string, string> = { 'user.name': 'Mastra Code', 'user.email': 'mastra-code@users.noreply.github.com' };
 const downloads = new Map<string, { at: number; done: Promise<boolean> }>();
 
 const SYSTEM = ['/System', '/usr', '/bin', '/sbin', '/Library', '/opt/homebrew', '/private/etc', '/private/var/db', '/dev'];

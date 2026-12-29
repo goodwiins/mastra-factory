@@ -41,12 +41,14 @@ export class Chats {
   /**
    * Ends a question that nobody answered, the way the owner's page answers one, so that the chat goes on and the
    * page stops showing it as open. `words` is all that is said for the owner, and the caller has refused the action.
-   * False when the question is not open here, for example because the owner's answer got there first.
+   * False when the question is not open here, for example because the owner's answer got there first, and `gone` when
+   * the chat was deleted.
    */
-  async close(id: string, call: string, words: string) {
+  async close(id: string, call: string, words: string): Promise<boolean | 'gone'> {
     const about = await this.#about(id);
+    if (!about) return 'gone';
     const session = this.#open.get(id)?.session;
-    if (!about || !session) return false;
+    if (!session) return false;
     const claim = session.claimToolSuspension(call);
     if (!claim.accepted) return false;
     const requestContext = new RequestContext();

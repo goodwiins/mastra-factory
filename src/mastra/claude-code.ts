@@ -301,7 +301,12 @@ class Run {
     child.stdin!.on('error', () => {});
     if (open) this.say(input);
     else child.stdin!.end(input);
-    // Set when Claude Code ended a turn with a message of the owner still unread. It answers that one next.
+    // Agents and commands that Claude Code started and does not wait for. It takes another turn when one of them ends.
+    let background: string[] = [];
+    // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
+    let worked = false;
+    // Set when Claude Code ended a turn that may not be its last: a message of the owner is still unread, and it answers that
+    // one next, or there was work in the background. A question that comes from there can only be asked in an open turn.
     let last: (() => void) | undefined;
     createInterface({ input: child.stdout! }).on('line', line => {
       let event;
@@ -312,6 +317,10 @@ class Run {
       }
       if (event.session_id) this.conversation = event.session_id;
       if (event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
+      // Each such event has the whole list. What is `ambient` is not part of the work.
+      if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
+        background = event.tasks.filter((task: { ambient?: boolean }) => !task.ambient).map((task: { description?: string }) => String(task.description ?? '').split('\n')[0]!.slice(0, 160));
+      if (background.length) worked = true;
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -353,8 +362,9 @@ class Run {
       // Without more to read, `claude` ends by itself, after it answered what it has already been given.
       if (this.open) child.stdin!.end();
       this.open = false;
-      last = this.#unread.size && !event.is_error ? end : undefined;
+      last = (this.#unread.size || worked) && !event.is_error ? end : undefined;
       if (!last) end();
+      else if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
     child.on('close', code => {
@@ -364,14 +374,16 @@ class Run {
       // Its last words wait for Mastra's next request, which brings the end of the late question.
       this.#over = true;
       clearInterval(this.#beat);
+      // That request may never come, for example because the chat was deleted.
+      clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => this.#expire(), this.wait);
       this.closed(true);
     });
   }
 
-  /** The longest wait for Mastra is over. Words that a late question holds back are kept for its answer. */
+  /** The longest wait for Mastra is over. Words that a late question holds back are kept once more as long, for its answer. */
   #expire() {
-    if (!this.calls.some(({ late }) => late)) return this.stop();
-    if (this.#over) return;
+    if (this.#over || !this.calls.some(({ late }) => late)) return this.stop();
     this.#finished = true;
     this.#tell(reply => {
       reply.write('content', '\n\nClaude Code was stopped here, because the question above stayed open for too long.');
@@ -449,7 +461,7 @@ class Run {
   }
 }
 
-type Chats = { close: (session: string, call: string, words: string) => Promise<boolean>; status: () => Promise<ChatLine[]> };
+type Chats = { close: (session: string, call: string, words: string) => Promise<boolean | 'gone'>; status: () => Promise<ChatLine[]> };
 
 /** The session's id, which starts the id of each of its chats. */
 const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
@@ -676,6 +688,8 @@ export class ClaudeCode {
             LANG: 'en_US.UTF-8',
             PATH: `${home}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
             MCP_TOOL_TIMEOUT: String(WAIT),
+            // Claude Code stops its agents in the background after 10 minutes, also one whose question still waits for the owner.
+            CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(WAIT),
           },
         },
       );
@@ -817,7 +831,9 @@ export class ClaudeCode {
       if (!asked.sent) return run.drop(asked);
       const closing = run.session && this.#chats ? this.#chats.close(run.session, asked.id, CLOSED) : Promise.resolve(false);
       void closing.catch(() => false).then(done => {
-        if (!done) console.warn('[claude-code] A question whose time is over could not be closed in its chat. What Claude Code says is kept until it is answered.');
+        // Nobody can answer in a chat that was deleted, so nothing is kept for it.
+        if (done === 'gone') run.stop();
+        else if (!done) console.warn('[claude-code] A question whose time is over could not be closed in its chat. What Claude Code says is kept for a while, in case it is answered.');
       });
     }, Math.max(0, wait - Math.min(15_000, wait / 10) - (Date.now() - began)));
     res.on('close', () => run.drop(asked));

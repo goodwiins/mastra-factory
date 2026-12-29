@@ -82,7 +82,7 @@ const push = `cd repo && git push --porcelain -u origin ${BRANCH}`;
 
 // 1. The live failure first, then the same push after a restart.
 let a = await start('session-a');
-const made = await a(`git clone -q --depth=1 --single-branch --branch main -- ${localCloneUrl('sample')} repo && cd repo && test $(git rev-parse --is-shallow-repository) = true && git checkout -qb ${BRANCH} && echo one > one.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm one`);
+const made = await a(`git clone -q --depth=1 --single-branch --branch main -- ${localCloneUrl('sample')} repo && cd repo && test $(git rev-parse --is-shallow-repository) = true && git checkout -qb ${BRANCH} && echo one > one.txt && git add -A && git -c user.name=T -c user.email=mastra-code@users.noreply.github.com commit -qm one`);
 ok('session clones, branches and commits', made.code === 0, made.said);
 const config = join(data, 'sandboxes', 'session-a', '.home', '.gitconfig');
 const now = readFileSync(config, 'utf8');
@@ -200,6 +200,7 @@ await fails('moved before the answer: nothing is published', () => publisher.pub
 
 // The branch moves between the answer and the publishing.
 const fresh = await ask('Add one');
+ok('an email address that is not Mastra Code\'s is pointed out', /LOOK FIRST: the commits show an email address .*“t@example\.invalid”\./.test(fresh.question.split('The agent wrote the rest.')[0]!), fresh.question);
 ok('Allow is taken', ((await fresh.answer(ALLOW)) as any).allowed === true);
 await a(`cd repo && echo three > three.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm three && git push -q origin ${BRANCH}`);
 await fails('moved after the answer: nothing is published', () => publisher.publish(request()), /moved after/);
