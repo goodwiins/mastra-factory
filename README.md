@@ -15,13 +15,27 @@ Read the [documentation](https://factory.mastra.ai/) or [watch the Mastra Factor
 | Storage     | PostgreSQL with pgvector                   | `DATABASE_URL`                      |
 | Auth        | [WorkOS](https://workos.com)               | `WORKOS_*`                          |
 | Source code | Your own GitHub App (here: only to read issues and pull requests, see `src/mastra/github-app.ts`) | `GITHUB_APP_*` |
-| Sandboxes   | Local — agent commands run on this machine | —                                   |
+| Sandboxes   | `LockedSandbox`: local, one locked folder per session (macOS only) | `src/mastra/locked-sandbox.ts` |
 | Secrets     | AES encryption of stored credentials       | `FACTORY_CREDENTIAL_ENCRYPTION_KEY` |
 
 To change a service, replace its instance in `src/mastra/index.ts`. See [Configure your Factory](#configure-your-factory).
 
+### Sandboxes
+
+Agent commands run on this Mac under `sandbox-exec`, not in a container or virtual machine. Each session works in its own clone in `.data/sandboxes/<session>`. The lock denies everything by default:
+
+- **Write:** the session's folder and its own push outbox only.
+- **Read:** those two, system tools, and the Git data of the session's projects. The contents of your real working folders, including `.env` files, stay closed. File names and sizes are visible across the Mac.
+- **Network, keychain and other apps:** no access.
+
+A `git push` in a session goes to `.data/outbox/<session>`, not to GitHub. The server publishes that commit as a draft pull request only after you choose **Allow once**. See `src/mastra/locked-sandbox.ts` and `src/mastra/publish.ts`.
+
 > [!WARNING]
-> Local sandboxes run agent commands as the server's user, with access to its files and network. Use them only on a machine dedicated to this Factory. For shared or multi-tenant hosts, replace `LocalFactorySandbox` with an isolated provider such as `E2BFactorySandbox`.
+> The `-my-mac` models do not use this lock. They run Claude Code as your user, with network access and your own Claude Code settings. Claude Code's auto mode and `hooks/gate.mjs` check their tool calls, and you are asked about risky ones. Pushes and draft pull requests that you set to **Always allow** go out without a question. See `./always.sh`.
+
+In every factory, each `-my-mac` session works in its own Git worktree of the project, on the card's branch: `.claude/worktrees/factory-<session>`, or the worktree that already has that branch. This keeps agents out of each other's files, and the gate turns away the changes to your main folder that it can see. It is not a lock: a script that an agent runs can still reach that folder. `.env` files and installed packages are not in a worktree.
+
+The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
 ## On this Mac
 
@@ -98,7 +112,7 @@ Continue with the [issue-to-pull-request walkthrough](https://factory.mastra.ai/
 | [Slack](https://factory.mastra.ai/configure/slack)         | Add a `SlackIntegration` to `integrations`.                               |
 | [Auth](https://factory.mastra.ai/configure/auth)           | Replace `MastraAuthWorkos` with another auth provider.                    |
 | [Storage](https://factory.mastra.ai/configure/storage)     | Replace `PgFactoryStorage` with another Factory storage adapter.          |
-| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | Replace `LocalFactorySandbox`, for example with `E2BFactorySandbox`.      |
+| [Sandboxes](https://factory.mastra.ai/configure/sandboxes) | Replace `LockedSandbox`. `src/mastra/publish.ts` reads its local outbox, so change that too. |
 
 ## Deploy
 

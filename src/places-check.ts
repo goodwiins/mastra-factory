@@ -1,0 +1,122 @@
+/**
+ * Checks where `-my-mac` sessions work: in every factory, each session has its own copy of each project.
+ * Mastra's own storage does the work here. The owner, the projects and the sessions are made up.
+ * No agent, no network, no real data. How a copy is made and removed: worktree-check.ts.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import { FactoryProjectsStorage } from '@mastra/factory/storage/domains/projects/base';
+import { SourceControlStorage } from '@mastra/factory/storage/domains/source-control/base';
+import { LibSQLFactoryStorage } from '@mastra/libsql';
+
+import { SweFactory } from './mastra/swe-factory.js';
+
+/** One factory with one project and one with two, as on the owner's Mac. The base branches differ on purpose. */
+const BASES = { alone: 'develop', first: 'main', second: 'develop' };
+type Name = keyof typeof BASES;
+const NAMES = Object.keys(BASES) as Name[];
+
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'factory-places-')));
+const data = join(temp, 'data'), orgId = 'o', userId = 'u';
+const main = (name: Name) => join(temp, name);
+const copy = (name: Name, session: { sessionId: string }) => join(main(name), '.claude/worktrees', `factory-${session.sessionId}`);
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=Made Up', '-c', 'user.email=made@up.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+const on = (folder: string) => git(folder, 'branch', '--show-current');
+
+try {
+  mkdirSync(data);
+  const db = new DatabaseSync(join(data, 'factory.db'));
+  db.exec("create table member (organizationId, userId, role); insert into member values ('o', 'u', 'owner')");
+  db.close();
+  for (const name of NAMES) {
+    mkdirSync(main(name));
+    git(main(name), 'init', '-q', '-b', BASES[name]);
+    writeFileSync(join(main(name), '.gitignore'), '.claude/worktrees/\n');
+    git(main(name), 'add', '-A');
+    git(main(name), 'commit', '-qm', 'start');
+  }
+
+  const storage = new LibSQLFactoryStorage({ id: 'places-check', url: `file:${join(temp, 'mastra.db')}` });
+  const sources = storage.registerDomain(new SourceControlStorage());
+  const projects = storage.registerDomain(new FactoryProjectsStorage());
+  await storage.init();
+  const control = sources.forIntegration('swe-factory');
+
+  /** Starts the factory as the server does. Each start also looks for copies to remove. */
+  const start = async () => {
+    const engine = new SweFactory({
+      data,
+      factories: [{ name: 'One', projects: ['alone'] }, { name: 'Two', projects: ['first', 'second'] }],
+      folders: NAMES.map(name => ({ name, path: main(name), base: BASES[name] })),
+    });
+    engine.routes({ runtime: { workItems: { listShared: async () => [] } }, storage: { projects, sourceControl: control } } as never);
+    await engine.start();
+    return engine;
+  };
+  const engine = await start();
+  assert(engine.diagnostics().connected);
+
+  const links = new Map<string, { factoryProjectId: string; projectRepositoryId: string }>();
+  for (const { id: factoryProjectId } of await projects.list({ orgId })) {
+    for (const { id: projectRepositoryId, repositoryId } of await control.projectRepositories.listByProject({ orgId, factoryProjectId })) {
+      links.set((await control.repositories.get({ orgId, id: repositoryId }))!.externalId, { factoryProjectId, projectRepositoryId });
+    }
+  }
+  const session = (name: Name, branch: string, who = userId) =>
+    control.sessions.create({ orgId, userId: who, sessionId: randomUUID(), ...links.get(name)!, branch, baseBranch: BASES[name] });
+
+  for (const name of NAMES) {
+    const [one, two] = [await session(name, `factory/${name}-1`), await session(name, `factory/${name}-2`)];
+    const [a, b] = await Promise.all([engine.placesOf(one.sessionId), engine.placesOf(two.sessionId)]);
+    assert.deepEqual([a[0]!.name, a[0]!.path, a[0]!.main], [name, copy(name, one), main(name)]);
+    assert.deepEqual([b[0]!.name, b[0]!.path, b[0]!.main], [name, copy(name, two), main(name)]);
+    assert.equal(on(a[0]!.path), `factory/${name}-1`);
+    assert.equal(on(b[0]!.path), `factory/${name}-2`);
+    assert.equal(on(main(name)), BASES[name]);
+    assert.equal(git(main(name), 'status', '--porcelain'), '');
+  }
+  console.log('PASS in every factory, each session gets its own copy, and the main folders are not touched');
+
+  const wide = await session('second', 'factory/wide');
+  assert.deepEqual((await engine.projectsOf(wide.sessionId)).map(({ path }) => path), [main('second'), main('first')]);
+  assert(!existsSync(copy('second', wide)));
+  assert.deepEqual(await engine.placesOf(randomUUID()), []);
+  console.log('PASS looking a project up makes no copy, and an unknown chat gets no folder');
+
+  const places = await engine.placesOf(wide.sessionId);
+  assert.deepEqual(places.map(place => [place.name, place.path, place.main]), [['second', copy('second', wide), main('second')], ['first', copy('first', wide), main('first')]]);
+  for (const { path } of places) assert.equal(on(path), 'factory/wide');
+  console.log('PASS the other project of the same factory is a copy too, from its own base branch');
+
+  const made = async (branch: string) => {
+    const it = await session('second', branch);
+    await engine.placesOf(it.sessionId);
+    return it;
+  };
+  const gone = await made('factory/gone'), unsaved = await made('factory/unsaved'), shared = await made('factory/shared');
+  await session('second', 'factory/shared', 'somebody else');
+  writeFileSync(join(copy('first', unsaved), 'draft.txt'), 'mine');
+  for (const { id } of [gone, unsaved, shared]) await control.sessions.delete(id);
+  // One project that cannot be looked at must not keep the others from being cleaned.
+  renameSync(main('alone'), join(temp, 'moved'));
+  const said: string[] = [];
+  console.info = console.warn = (...what: unknown[]) => void said.push(what.map(String).join(' '));
+  await start();
+  // The projects are done in order, so `first` is done once `second` is.
+  for (let wait = 0; wait < 200 && existsSync(copy('second', gone)); wait++) await sleep(50);
+  assert(!existsSync(copy('second', gone)) && !existsSync(copy('first', gone)), said.join('\n'));
+  for (const stays of [wide, unsaved, shared]) assert(existsSync(copy('first', stays)));
+  assert(git(main('first'), 'branch', '--list', 'factory/gone'));
+  assert(said.some(line => line.includes('alone')), said.join('\n'));
+  console.log('PASS the copies of a deleted session go, but not with unsaved files or when the card has another session');
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}

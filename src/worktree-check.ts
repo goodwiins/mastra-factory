@@ -1,7 +1,7 @@
 /** Checks the copy of a project that each `-my-mac` session gets. Everything is made up. No network, no `claude`. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { copyFor, sweep } from './mastra/worktree.js';
@@ -16,7 +16,7 @@ const on = (folder: string) => git(folder, 'branch', '--show-current');
 try {
   mkdirSync(join(main, '.claude/skills/one'), { recursive: true });
   git(main, 'init', '-q', '-b', 'main');
-  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.claude/settings.json\n.claude/skills/\n.env\n');
+  writeFileSync(join(main, '.gitignore'), '.claude/worktrees/\n.claude/settings.json\n.claude/skills/\n.agents/\n.env\n');
   writeFileSync(join(main, 'a.txt'), 'one\n');
   writeFileSync(join(main, '.mcp.json'), '{}');
   git(main, 'add', '-A');
@@ -46,6 +46,26 @@ try {
   assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
   assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
   console.log('PASS ignored Claude settings come along and stay current, .env does not, and drafts stay');
+
+  // NOUS links some skills to a folder that Git ignores too. Every message brings them along again.
+  mkdirSync(join(main, '.agents/two'), { recursive: true });
+  writeFileSync(join(main, '.agents/two/SKILL.md'), 'linked');
+  symlinkSync('../../.agents/two', join(main, '.claude/skills/two'));
+  symlinkSync('../../.agents/two/SKILL.md', join(main, '.claude/skills/file.md'));
+  symlinkSync('../../nowhere', join(main, '.claude/skills/dead'));
+  for (let message = 0; message < 2; message++) await copyFor(project, { id: id(1), branch: 'factory/item-1' });
+  for (const name of ['two/SKILL.md', 'file.md']) {
+    assert.equal(readFileSync(join(one, '.claude/skills', name), 'utf8'), 'linked');
+    assert(realpathSync(join(one, '.claude/skills', name)).startsWith(one));
+  }
+  assert(!existsSync(join(one, '.claude/skills/dead')));
+  rmSync(join(one, '.claude/settings.json'));
+  symlinkSync(join(main, 'a.txt'), join(one, '.claude/settings.json'));
+  await copyFor(project, { id: id(1), branch: 'factory/item-1' });
+  assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
+  assert.equal(readFileSync(join(main, 'a.txt'), 'utf8'), 'the owner is editing this\n');
+  assert.equal(git(one, 'status', '--porcelain'), '?? draft.txt');
+  console.log('PASS what a linked skill leads to comes along with each message, and no link leads back to the main folder');
 
   assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
   const older = join(main, '.worktrees/card');

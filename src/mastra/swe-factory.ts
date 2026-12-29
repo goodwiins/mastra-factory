@@ -21,6 +21,7 @@ import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { markReady, mergeFacts, squashMerge } from './github-merge.js';
 import { Merger } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
+import { copyFor, sweep } from './worktree.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -38,6 +39,8 @@ const EVERY = 15_000;
 const RETRY = 120_000;
 /** How long to wait before Linear is asked again for a project it did not have. */
 const AGAIN = 10 * 60_000;
+/** How often the copies of deleted sessions are looked for. */
+const SWEEP = 60 * 60_000;
 
 const refuse = async (): Promise<never> => {
   throw new Error('This server opens draft pull requests only, after the owner allowed it. The owner does everything else on GitHub.');
@@ -256,6 +259,8 @@ export class SweFactory implements FactoryIntegration {
       setTimeout(tick, EVERY).unref();
     };
     await tick();
+    void this.#sweep();
+    setInterval(() => void this.#sweep(), SWEEP).unref();
   }
 
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
@@ -274,6 +279,44 @@ export class SweFactory implements FactoryIntegration {
       if (project) found.push(project);
     }
     return found;
+  }
+
+  /**
+   * Where a `-my-mac` chat works: in its own copy of each of those projects. `main` is the project's real folder.
+   * This makes the copies that are missing, so only starting an agent may call it.
+   */
+  async placesOf(sessionId: string): Promise<(Profile & { main: string })[]> {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session) return [];
+    return Promise.all(
+      (await this.projectsOf(sessionId)).map(async (project, index) => {
+        // The session's base branch is one of its own project. Another project starts from its own.
+        const path = await copyFor(project, { id: sessionId, branch: session.branch, base: index ? undefined : session.baseBranch });
+        return { ...project, path, main: project.path };
+      }),
+    );
+  }
+
+  /** Removes the clean copies of deleted sessions, in every project. */
+  async #sweep() {
+    const places = this.#places;
+    if (!places) return;
+    // Looked up for each copy, not once: a card can get a new session at any moment, and it works in the same copy.
+    const live = async ({ session, branch }: { session: string; branch?: string }) => {
+      if (await this.#control.sessions.getBySessionId(session)) return true;
+      for (const { orgId, factoryProjectId } of places) {
+        const sessions = await this.#control.sessions.listSharedByProject({ orgId, factoryProjectId });
+        if (sessions.some(other => other.branch === branch)) return true;
+      }
+      return false;
+    };
+    for (const project of this.projects()) {
+      try {
+        for (const path of await sweep(project, live)) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
+      } catch (error) {
+        console.warn(`[swe-factory] Could not look for old copies of ${project.name}: ${error instanceof Error ? error.message : error}`);
+      }
+    }
   }
 
   projects(): Profile[] {

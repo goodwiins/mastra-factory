@@ -6,7 +6,7 @@
  * used: a card has one copy, also when it has two sessions. Nothing here forces, downloads or deletes a branch.
  */
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, realpathSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -46,7 +46,14 @@ async function carry(main: string, copy: string) {
   // Only files that Git ignores are copied, so none of them can end up in a commit. This is asked in the
   // main folder: a rule such as `.claude/skills/` does not match in a copy where that folder is still missing.
   const ignored = (await git(main, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...CARRY)).split('\0').filter(Boolean);
-  for (const name of ignored) cpSync(join(main, name), join(copy, name), { recursive: true, force: true });
+  for (const name of ignored) {
+    const from = join(main, name), to = join(copy, name);
+    if (!existsSync(from)) continue; // A link that leads nowhere.
+    // What a link leads to comes along, not the link itself: a copy may lack it, and a link would lead back to the
+    // owner's files. Links are resolved first, because `cpSync` fails on some of them the second time.
+    if (lstatSync(to, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(to);
+    cpSync(realpathSync(from), to, { recursive: true, force: true, dereference: true, filter: path => existsSync(path) });
+  }
 }
 
 /** The folder where this session works on this project. Made when it is not there yet. */

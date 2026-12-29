@@ -29,7 +29,7 @@ const claude = new ClaudeCode({
   data,
   secret: setting('STATE_SECRET'),
   port: Number(process.env.CLAUDE_PORT ?? 4113),
-  projects: session => engine.projectsOf(session),
+  projects: session => engine.placesOf(session),
 });
 const engine: SweFactory = new SweFactory({
   data,
