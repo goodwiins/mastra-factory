@@ -8,7 +8,9 @@
  *        node checks.mjs build               build only
  *
  * It ends with code 1 when a check fails. The checks make up their own data in the temporary folder
- * (TMPDIR) and leave it there. None of them needs the running factory.
+ * (TMPDIR) and leave it there. Only `risk` makes a folder `.risk-check-…` there and another one in the
+ * home folder, and removes both when it ends, or in its next run when it was stopped. None of them needs
+ * the running factory.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
