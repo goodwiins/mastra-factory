@@ -53,7 +53,7 @@ After a `-my-mac` model finishes an answer, you can restart Factory and send you
 
 Factory checks each worktree against the checkout where the previous turn finished. New commits on the same branch keep the chat resumable. If a review finished on a detached commit, the worktree must still be on that commit. Switching back to the branch starts from chat history.
 
-For a turn without background work, Factory waits up to one second after the final result for Claude Code to exit cleanly. If it takes longer, Factory delivers the answer and skips the checkpoint. When a turn includes background work, Factory waits for the worker to exit before finalizing the answer. A clean exit can then save a checkpoint even after that first second.
+For a turn without background work, Factory waits up to one second after the final result for Claude Code to exit cleanly. If it takes longer, Factory delivers the answer and skips the checkpoint. When a turn includes background work, Factory waits for the worker to exit before finalizing the answer. A clean exit can then save a checkpoint even after that first second. Other sessions must wait for the worker to exit before they can use its worktrees, including after you press Stop.
 
 A changed context or missing checkpoint starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
 

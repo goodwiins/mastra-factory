@@ -467,18 +467,17 @@ class Run {
           // Snapshot the checkout before releasing its reservation. A late answer delivered
           // after release cannot certify the state another worker may now be using.
           const reply = this.#reply;
+          if (this.#stopped && reply?.res.destroyed) return;
           if (cleanExit && event.is_error === false && this.conversation && !this.#stopped && !this.calls.length
             && reply && !reply.done && !reply.res.destroyed)
             this.ended?.(this.conversation, reply.messages, reply.content);
-          // A failed turn can still have background writers until the child closes.
-          if (!background.length) this.#releaseCopies();
           this.#tell(target => event.is_error
             ? target.fail(`Claude Code: ${event.result ?? event.subtype}`)
             : target.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote }));
         };
-        // Commit before acknowledging a completed turn, but only once the worker has closed
-        // cleanly. Streamed text has already gone out. A slow exit forfeits the checkpoint.
-        if (!this.#child || event.is_error !== false || !this.ended || !this.conversation || this.#reply?.done) return finish();
+        // The grace period limits how long we hold the answer. Only child.close releases
+        // the copies, including after Stop or a worker that outlives this deadline.
+        if (!this.#child || !this.copies || this.#reply?.done || background.length) return finish();
         const grace = setTimeout(() => {
           finishOnClose = undefined;
           finish();
