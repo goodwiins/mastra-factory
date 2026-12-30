@@ -121,7 +121,7 @@ export async function mergeFacts(sourceId: string, number: string, get = read, c
   };
   const checks = complete(runs, 'check_runs', check =>
     positive(check.id) && named(check.name) && (check.app == null || positive(check.app.id)));
-  const states = complete(status, 'statuses', check => named(check.context));
+  const states = complete(status, 'statuses', check => positive(check.id) && named(check.context));
   for (const check of checks) {
     if (!replaced(check as Check, checks as Check[])) facts.checks.push({ name: check.name, state: check.status === 'completed' ? judge(check.conclusion) : 'pending' });
   }
@@ -138,7 +138,7 @@ export async function mergeFacts(sourceId: string, number: string, get = read, c
   }
   facts.ciRevision = [
     ...checks.map(check => `job:${check.id}`),
-    ...states.map(status => `status:${status.context}:${status.id ?? ''}`),
+    ...states.map(status => `status:${status.context}:${status.id}`),
     ...flows.map(flow => `run:${flow.id}:${flow.run_attempt}`),
   ].sort();
   if (confirming) {

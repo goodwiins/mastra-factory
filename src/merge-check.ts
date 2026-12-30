@@ -15,6 +15,7 @@ const commit = 'a'.repeat(40);
 const good: MergeFacts = {
   repositoryId: 11, open: true, draft: false, own: true, author: 'owner', title: 'Made-up change', body: 'Fixes X-1', labels: [], headSha: commit,
   state: 'clean', files: ['backend/src/search.py', 'frontend/src/App.tsx'], checks: [{ name: 'Tests', state: 'green' }], objections: [], moved: [],
+  ciRevision: ['job:8', 'run:1:1', 'status:lint:3'],
 };
 const is = (name: string, act: string, more: Partial<MergeFacts>) => {
   const answer = decide({ ...good, ...more }, commit, 'Owner');
@@ -145,8 +146,9 @@ const changes: [string, boolean, Partial<MergeFacts> | undefined, string?][] = [
   ['objection', false, { objections: ['other'] }],
   ['incomplete reviews', false, { objections: undefined }],
   ['new check', false, { checks: [{ name: 'Tests', state: 'pending' }] }],
-  ['a new green workflow attempt', false, { ciRevision: ['run:1:2'] }],
-  ['a new green job on a draft', true, { ciRevision: ['job:9'] }],
+  ['a new green workflow attempt', false, { ciRevision: ['job:8', 'run:1:2', 'status:lint:3'] }],
+  ['a new green job on a draft', true, { ciRevision: ['job:9', 'run:1:1', 'status:lint:3'] }],
+  ['a replacement green status', false, { ciRevision: ['job:8', 'run:1:1', 'status:lint:4'] }],
   ['closed', false, { open: false }],
   ['missing', false, undefined],
   ['repository changed', false, { repositoryId: 12 }],

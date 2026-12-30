@@ -104,7 +104,7 @@ await check('anonymous reviews do not cancel each other', 'owner', { pages: [[{ 
 await check('reused login does not transfer a review', 'owner', { pages: [[{ ...objection, user: { id: 1, login: 'name' } }, { user: { id: 2, login: 'name' }, state: 'APPROVED' }]] });
 await check('a renamed reviewer keeps the same ID', 'merge', { pages: [[{ ...objection, user: { id: 1, login: 'before' } }, { user: { id: 1, login: 'after' }, state: 'APPROVED' }]] });
 await check('a login-only reviewer can approve after case changes', 'merge', { pages: [[objection, { user: { login: 'Reader' }, state: 'APPROVED' }]] });
-const passed = { context: 'build', state: 'success' };
+const passed = { id: 3, context: 'build', state: 'success' };
 for (const missing of ['checks', 'statuses', 'workflows'] as const) {
   await check(`an absent ${missing} list is incomplete even at count zero`, 'wait', { missing, statuses: [passed] });
 }
@@ -120,8 +120,9 @@ await check('malformed reviewer IDs cannot fall back to a shared login', 'wait',
   { ...objection, user: { id: '1', login: 'reader' } }, { user: { id: '2', login: 'reader' }, state: 'APPROVED' },
 ]] });
 await check('a missing attempt cannot be overruled by a success', 'wait', { flows: [{ ...failed, run_attempt: null }, success] });
-await check('a status must identify its context', 'wait', { jobs: [], statuses: [{ state: 'success' }] });
-await check('a status with a context can be the only job', 'merge', { jobs: [], statuses: [passed] });
+await check('a status must identify its context', 'wait', { jobs: [], statuses: [{ id: 3, state: 'success' }] });
+await check('a status must identify its attempt', 'wait', { jobs: [], statuses: [{ context: 'lint', state: 'success' }] });
+await check('a status with a context and ID can be the only job', 'merge', { jobs: [], statuses: [passed] });
 const cancelled = { ...success, id: 41, conclusion: 'cancelled' };
 await check('unnamed jobs cannot count as a rerun', 'wait', { jobs: [{ ...cancelled, name: undefined }, { ...success, name: undefined }] });
 await check('a nonnumeric job ID cannot count as a rerun', 'wait', { jobs: [{ ...cancelled, id: '41' }, success] });
