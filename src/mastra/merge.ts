@@ -32,6 +32,8 @@ export type MergeFacts = {
   /** Every file it changes, with old names too. Nothing when the list is not complete. */
   files?: string[];
   checks: { name: string; state: 'green' | 'pending' | 'failed' }[];
+  /** Stable identities of the reported jobs, statuses and workflow attempts. */
+  ciRevision?: string[];
   /** People who asked for changes on GitHub and have not taken that back. */
   objections?: string[];
   /** The files that changed in the main branch since this branch left it. Nothing when the list is not complete. */
@@ -229,6 +231,10 @@ export class Merger {
             if (fresh.act !== act) {
               if (fresh.act === 'owner') this.#say(name, `needs you: ${fresh.why}`);
               else this.#say(name, `waits: ${fresh.act === 'wait' ? fresh.why : 'Draft status changed during this round.'}`);
+              continue;
+            }
+            if (!isDeepStrictEqual(latest.ciRevision, facts.ciRevision)) {
+              this.#say(name, 'waits: The reported checks changed during this round.');
               continue;
             }
           }

@@ -145,6 +145,8 @@ const changes: [string, boolean, Partial<MergeFacts> | undefined, string?][] = [
   ['objection', false, { objections: ['other'] }],
   ['incomplete reviews', false, { objections: undefined }],
   ['new check', false, { checks: [{ name: 'Tests', state: 'pending' }] }],
+  ['a new green workflow attempt', false, { ciRevision: ['run:1:2'] }],
+  ['a new green job on a draft', true, { ciRevision: ['job:9'] }],
   ['closed', false, { open: false }],
   ['missing', false, undefined],
   ['repository changed', false, { repositoryId: 12 }],

@@ -59,6 +59,31 @@ await check('a hold while reading the files still counts', 'owner', { duringRead
 await check('a changed draft head invalidates earlier checks', 'incomplete', { draft: true, duringRead: { head: { repo, sha: 'c'.repeat(40) } } });
 await check('a change to main invalidates earlier comparisons', 'incomplete', { duringRead: { base: { ...request.base, sha: 'd'.repeat(40) } } });
 await check('missing draft state cannot authorize a merge', 'incomplete', { duringRead: { draft: undefined } });
+
+// A rerun does not change the PR's head, base, draft flag or file count.
+for (const draft of [true, false]) for (const restart of ['files', 'reviews']) {
+  let restarted = false;
+  const facts = await mergeFacts('made-up/sample', '7', async (_, path) => {
+    const { pathname, searchParams } = new URL(path, 'https://example.invalid/');
+    const second = searchParams.get('page') === '2';
+    if (pathname === `/pulls/7/${restart}` && second) restarted = true;
+    const run = restarted ? { ...success, run_attempt: 2, status: 'in_progress', conclusion: null } : success;
+    switch (pathname) {
+      case '/pulls/7': return { ...request, changed_files: 101, draft };
+      case '/pulls/7/files': return Array.from({ length: second ? 1 : 100 }, (_, i) => ({ filename: `src/${second}-${i}.ts` }));
+      case '/pulls/7/reviews': return second ? [] : fullPage;
+      case `/commits/${sha}/check-runs`: return { total_count: 1, check_runs: [success] };
+      case `/commits/${sha}/status`: return { total_count: 0, statuses: [] };
+      case '/actions/runs': return { total_count: 1, workflow_runs: [run] };
+      case `/compare/main...${sha}`: return { behind_by: 0 };
+      default: throw new Error(`Unexpected read: ${path}`);
+    }
+  }, true);
+  assert(restarted && facts);
+  assert.equal(decide(facts, sha, 'owner').act, 'wait', `CI restarted on page two of ${restart} (draft=${draft})`);
+}
+console.log('PASS a rerun during file or review pagination stops both ready and merge');
+
 await check('first review page missing', 'wait', { pages: [null] });
 await check('last review page missing on a draft', 'wait', { pages: [fullPage, null], draft: true });
 await check('invalid page shape', 'wait', { pages: [{}] });

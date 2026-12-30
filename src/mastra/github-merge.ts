@@ -89,15 +89,29 @@ export async function mergeFacts(sourceId: string, number: string, get = read, c
   if (!facts.open) return facts;
   const sha = facts.headSha;
   const base = encodeURIComponent(raw.base.ref);
-  const [files, runs, status, workflows, reviews, between] = await Promise.all([
-    all(repository, `pulls/${id}/files`, 1_000, get),
+  const readCI = () => Promise.all([
     get(repository, `commits/${sha}/check-runs?filter=latest&per_page=100`),
     get(repository, `commits/${sha}/status?per_page=100`),
     get(repository, `actions/runs?head_sha=${sha}&per_page=100`),
-    confirming ? undefined : all(repository, `pulls/${id}/reviews`, 1_000, get),
+  ]);
+  const readReviews = () => all(repository, `pulls/${id}/reviews`, 1_000, get);
+  const [files, between, reviews, ci] = await Promise.all([
+    all(repository, `pulls/${id}/files`, 1_000, get),
     get(repository, `compare/${base}...${sha}`),
+    confirming ? undefined : readReviews(),
+    confirming ? undefined : readCI(),
   ]);
   if (files && files.length === raw.changed_files) facts.files = names(files);
+  if (between?.behind_by === 0) facts.moved = [];
+  else if (between?.merge_base_commit?.sha) {
+    const since = await get(repository, `compare/${between.merge_base_commit.sha}...${base}`);
+    // GitHub names at most 300 files here.
+    if (since?.files && since.files.length < 300) facts.moved = names(since.files);
+  }
+  // On confirmation, finish every paginated read before sampling CI. A rerun
+  // can invalidate green checks without changing anything on the PR itself.
+  facts.objections = objections(confirming ? await readReviews() : reviews);
+  const [runs, status, workflows] = ci ?? await readCI();
   // A count of zero without the corresponding array is still an incomplete response.
   const complete = (page: Raw | null, key: string, valid: (row: Raw) => boolean): Raw[] => {
     const rows = page?.[key];
@@ -122,23 +136,19 @@ export async function mergeFacts(sourceId: string, number: string, get = read, c
     // A workflow alone cannot replace the requirement for a reported check.
     if (state !== 'green') facts.checks.push({ name: flow.name ?? 'workflow', state });
   }
-  if (between?.behind_by === 0) facts.moved = [];
-  else if (between?.merge_base_commit?.sha) {
-    const since = await get(repository, `compare/${between.merge_base_commit.sha}...${base}`);
-    // GitHub names at most 300 files here.
-    if (since?.files && since.files.length < 300) facts.moved = names(since.files);
-  }
+  facts.ciRevision = [
+    ...checks.map(check => `job:${check.id}`),
+    ...states.map(status => `status:${status.context}:${status.id ?? ''}`),
+    ...flows.map(flow => `run:${flow.id}:${flow.run_attempt}`),
+  ].sort();
   if (confirming) {
-    // File lists and comparisons may take several pages. Read the reviews and
-    // PR last, and never combine evidence from different heads or bases.
-    facts.objections = objections(await all(repository, `pulls/${id}/reviews`, 1_000, get));
+    // Never combine evidence from different heads or bases.
     const last = await get(repository, `pulls/${id}`);
     const current = details(last);
     if (!current || current.headSha !== sha || current.repositoryId !== facts.repositoryId ||
         last.base.ref !== raw.base.ref || last.base.sha !== raw.base.sha || last.changed_files !== raw.changed_files) return undefined;
     return { ...facts, ...current };
   }
-  facts.objections = objections(reviews);
   return facts;
 }
 
