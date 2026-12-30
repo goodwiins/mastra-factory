@@ -495,7 +495,7 @@ try {
 // Approval can change during any of the asynchronous parts of a merge round.
 await new Promise(done => setTimeout(done, 110));
 writeFileSync(join(data, 'merge.json'), '{"mode":"on"}');
-for (const point of ['facts', 'second', 'active run', 'board read', 'unchanged']) {
+for (const point of ['facts', 'second', 'refresh', 'active run', 'board read', 'unchanged']) {
   await review(card.id, 'approve', 'Good.');
   ok(`approved at the start of the round (${point})`, (await mergeable()) === second);
   const act: string[] = [];
@@ -509,8 +509,8 @@ for (const point of ['facts', 'second', 'active run', 'board read', 'unchanged']
       return approved;
     },
     facts: async () => {
-      if (point === 'facts') revoke();
-      return { repositoryId: 11, open: true, own: true, draft: point === 'second', author: 'owner', title: 'OK', body: '', labels: [],
+      if (point === 'facts' || (point === 'refresh' && reads === 1)) revoke();
+      return { repositoryId: 11, open: true, own: true, draft: point === 'second' || point === 'refresh', author: 'owner', title: 'OK', body: '', labels: [],
         headSha: second, state: 'clean', files: ['a.ts'], checks: [{ name: 'test', state: 'green' }], objections: [], moved: [] };
     },
     owner: async () => 'owner',
