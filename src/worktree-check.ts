@@ -80,6 +80,32 @@ try {
   assert.equal(git(one, 'status', '--porcelain'), '?? draft.txt');
   console.log('PASS what a linked skill leads to comes along with each message, and no link leads back to the main folder');
 
+  const sync = () => copyFor(project, { id: id(1), branch: 'factory/item-1' });
+  const skill = (where: string, name: string) => join(where, '.claude/skills/one', name);
+  const linked = (where: string) => join(where, '.claude/skills/two/extra.md');
+  const source = join(main, '.agents/two/extra.md');
+  writeFileSync(source, 'linked extra');
+  writeFileSync(skill(one, 'mine.md'), 'session original');
+  for (const name of ['old.md', 'edited.md', 'mine.md', 'kept.md']) writeFileSync(skill(main, name), 'first');
+  await sync();
+  assert.equal(readFileSync(linked(one), 'utf8'), 'linked extra');
+  writeFileSync(skill(one, 'edited.md'), 'session edit');
+  git(one, 'add', '-f', '.claude/skills/one/kept.md');
+  for (const name of ['old.md', 'edited.md']) writeFileSync(skill(main, name), 'second');
+  await sync();
+  assert.equal(readFileSync(skill(one, 'old.md'), 'utf8'), 'second');
+  assert.equal(readFileSync(skill(one, 'edited.md'), 'utf8'), 'session edit');
+  assert.equal(readFileSync(skill(one, 'mine.md'), 'utf8'), 'session original');
+  for (const name of ['old.md', 'edited.md', 'mine.md', 'kept.md']) rmSync(skill(main, name));
+  rmSync(source);
+  await sync();
+  assert(!existsSync(skill(one, 'old.md')));
+  assert(!existsSync(linked(one)));
+  assert.equal(readFileSync(skill(one, 'edited.md'), 'utf8'), 'session edit');
+  assert.equal(readFileSync(skill(one, 'mine.md'), 'utf8'), 'session original');
+  assert.equal(readFileSync(skill(one, 'kept.md'), 'utf8'), 'first');
+  console.log('PASS removed skills disappear on resume while local edits, new files and tracked files stay');
+
   assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
   const older = join(main, '.worktrees/card');
   git(main, 'worktree', 'add', '-q', '-b', 'factory/linear-old', older);

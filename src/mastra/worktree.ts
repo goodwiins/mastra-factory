@@ -6,7 +6,8 @@
  * used: a card has one copy, also when it has two sessions. Nothing here forces, downloads or deletes a branch.
  */
 import { execFile } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -65,12 +66,11 @@ function inTurn<T>(main: string, work: () => Promise<T>): Promise<T> {
   return next;
 }
 
-const isLink = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
-
 /** Those of these files that Git ignores in this folder. A file that the branch has in Git is not one of them. */
 async function ignoredIn(folder: string, names: string[]) {
   // Git refuses all of them when one leads through a link. A branch with such a link brings its own files.
-  const direct = names.filter(name => !name.split('/').slice(0, -1).some((_, at, parts) => isLink(join(folder, ...parts.slice(0, at + 1)))));
+  const direct = names.filter(name => name.split('/').slice(0, -1).every((_, at, parts) =>
+    lstatSync(join(folder, ...parts.slice(0, at + 1)), { throwIfNoEntry: false })?.isDirectory() ?? true));
   if (!direct.length) return [];
   const asked = start(folder, 'check-ignore', '-z', '--stdin');
   asked.child.stdin!.on('error', () => {}); // Git ended before it read everything. Then `asked` fails too.
@@ -79,17 +79,52 @@ async function ignoredIn(folder: string, names: string[]) {
   return (await asked.catch(error => { if (error.code === 1) return { stdout: '' }; throw error; })).stdout.split('\0').filter(Boolean);
 }
 
-async function carry(main: string, copy: string) {
-  // Only files that Git ignores are copied, so none of them can end up in a commit. The main folder tells which there
-  // are. The copy is asked too: its branch can have some of them in Git while the main folder is on an older commit.
+// A linked skill can contain both files supplied by the project and files created in the session.
+// Expand links at the source so the destination can be checked one file at a time.
+function collect(files: Map<string, string>, name: string, path: string, parents = new Set<string>()) {
+  if (!existsSync(path)) return;
+  const from = realpathSync(path), entry = lstatSync(from);
+  if (entry.isFile()) files.set(name, from);
+  if (!entry.isDirectory() || parents.has(from)) return;
+  parents.add(from);
+  for (const part of readdirSync(from)) if (part !== '.git') collect(files, join(name, part), join(from, part), parents);
+  parents.delete(from);
+}
+
+const stamp = (path: string) => createHash('sha256').update(String(lstatSync(path).mode)).update(readFileSync(path)).digest('hex');
+
+async function carry(main: string, copy: string, record: string) {
   const ignored = (await git(main, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...CARRY)).split('\0').filter(Boolean);
-  for (const name of await ignoredIn(copy, ignored)) {
-    const from = join(main, name), to = join(copy, name);
-    if (!existsSync(from)) continue; // A link that leads nowhere.
-    // What a link leads to comes along, not the link itself: a copy may lack it, and a link would lead back to the
-    // owner's files. Links are resolved first, because `cpSync` fails on some of them the second time.
-    if (isLink(to)) rmSync(to);
-    cpSync(realpathSync(from), to, { recursive: true, force: true, dereference: true, filter: path => existsSync(path) });
+  const sources = new Map<string, string>();
+  for (const name of ignored) collect(sources, name, join(main, name));
+  const before = existsSync(record) ? readFileSync(record, 'utf8') : '[]';
+  const previous = new Map<string, string>(JSON.parse(before)), next = new Map<string, string>();
+  const names = [...new Set([...sources.keys(), ...previous.keys()])].filter(name =>
+    name.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git') &&
+    CARRY.some(root => name === root || name.startsWith(root + '/')));
+  // Recheck the index even for deleted sources. The card's branch may now track the destination.
+  for (const name of await ignoredIn(copy, names)) {
+    const from = sources.get(name), to = join(copy, name), old = previous.get(name);
+    const entry = lstatSync(to, { throwIfNoEntry: false });
+    if (entry) {
+      if (!old) continue; // An existing session file, including copies from before these records.
+      if (entry.isSymbolicLink()) {
+        // Replace a link back into the owner's files, but leave the session's own links alone.
+        const target = existsSync(to) && realpathSync(to);
+        if (!from || !target || !target.startsWith(main + sep) || target.startsWith(copy + sep)) continue;
+        rmSync(to);
+      } else if (!entry.isFile() || stamp(to) !== old) continue; // The session edited it.
+      else if (!from) rmSync(to);
+    }
+    if (!from) continue;
+    const current = stamp(from);
+    if (!entry?.isFile() || old !== current) cpSync(from, to);
+    next.set(name, current);
+  }
+  const after = JSON.stringify([...next]);
+  if (before !== after) {
+    writeFileSync(record + '.new', after, { mode: 0o600 });
+    renameSync(record + '.new', record);
   }
 }
 
@@ -155,7 +190,7 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
     }
     const list = await users(copy);
     if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
-    await carry(main, copy);
+    await carry(main, copy, join(dirname(list), 'factory-carried.json'));
     return copy;
   });
 }
