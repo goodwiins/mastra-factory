@@ -145,6 +145,7 @@ type Request = {
 /** A call marked `alone` is a question of the Allow or Deny check. It goes to Mastra by itself. With `late`, its time is over. */
 type Call = { id: string; name: string; args: unknown; sent: boolean; alone: boolean; late?: boolean; answer: (text: string) => void };
 type Usage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+type ResumeRetry = { id: string; fresh: () => void };
 
 const text = ({ content }: Message) =>
   typeof content === 'string'
@@ -254,6 +255,8 @@ class Run {
   #timer?: NodeJS.Timeout;
   #batch?: NodeJS.Timeout;
   #child?: ChildProcess;
+  /** Only until the first sign that Claude Code took up the input or used a tool. */
+  #retry?: ResumeRetry;
   #killTimer?: NodeJS.Timeout;
   #stopped = false;
   #limit?: NodeJS.Timeout;
@@ -311,6 +314,7 @@ class Run {
 
   /** Gives a message of the owner to a run that is at work. Claude Code reads it after the tool call it is in. */
   say(content: string) {
+    this.#retry = undefined;
     const uuid = randomUUID();
     this.#completed = undefined;
     this.#unread.add(uuid);
@@ -322,22 +326,27 @@ class Run {
     this.copies = undefined;
   }
 
+  /** A gate or MCP call can reach us before any work shows up on stdout. */
+  toolStarted() {
+    this.#retry = undefined;
+  }
+
   /** With `open`, `claude` must have been started to read messages as JSON lines. */
-  start(child: ChildProcess, input: string, open = false) {
+  start(child: ChildProcess, input: string, open = false, retry?: ResumeRetry) {
     this.#child = child;
     this.open = open;
-    let errors = '';
-    // Stop removes the run from the bridge immediately, but the worker can
-    // still write until it exits. A failed spawn also emits close after error.
-    child.once('close', () => {
-      clearTimeout(this.#killTimer);
-      this.#child = undefined;
-      this.#releaseCopies();
+    let errors = '', missing = false;
+    child.stderr!.on('data', data => {
+      errors += data;
+      if (errors.length > 2000) {
+        this.#retry = undefined;
+        errors = errors.slice(-2000);
+      }
     });
-    child.stderr!.on('data', data => (errors = (errors + data).slice(-2000)));
     child.stdin!.on('error', () => {});
     if (open) this.say(input);
     else child.stdin!.end(input);
+    this.#retry = retry;
     // Agents and commands that Claude Code started and does not wait for. It takes another turn when one of them ends.
     let background: string[] = [];
     // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
@@ -349,9 +358,18 @@ class Run {
       try {
         event = JSON.parse(line);
       } catch {
+        this.#retry = undefined;
         return;
       }
       const nested = Boolean(event.parent_tool_use_id);
+      if (this.#retry && !missing && !nested && event.type === 'result' && event.is_error === true
+        && event.startup_failure_reason === 'resume_target_not_found' && event.num_turns === 0 && event.session_id === this.#retry.id) {
+        // Wait for close. A later event, a signal or a disconnected client cancels the retry.
+        missing = true;
+        this.#close();
+        return;
+      }
+      this.#retry = undefined;
       if (!nested && typeof event.session_id === 'string' && event.session_id) this.conversation = event.session_id;
       if (!nested && event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
       // Each such event has the whole list. What is `ambient` is not part of the work.
@@ -398,7 +416,7 @@ class Run {
         const wrote = usage.output_tokens || 0;
         this.#tell(reply => {
           if (event.is_error) return reply.fail(`Claude Code: ${event.result ?? event.subtype}`);
-          if (this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
+          if (event.is_error === false && this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
             this.ended?.(this.conversation, reply.messages, reply.content);
           reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote });
         });
@@ -416,6 +434,24 @@ class Run {
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
     child.on('close', (code, signal) => {
+      clearTimeout(this.#killTimer);
+      this.#child = undefined;
+      const retry = this.#retry;
+      this.#retry = undefined;
+      if (retry && code === 1 && !this.#stopped && this.#reply && !this.#reply.done && !this.#reply.res.destroyed
+        && (missing || errors.trim() === `No conversation found with session ID: ${retry.id}`)) {
+        // The CLI rejected the first input before reading it. Keep the gate, reply and worktrees
+        // for the replacement worker, but never wait for the rejected input's acknowledgement.
+        this.#unread.clear();
+        try {
+          return retry.fresh();
+        } catch (error) {
+          this.#reply.fail(`Claude Code did not start: ${String(error)}`);
+          return this.stop();
+        }
+      }
+      // Stop removes the run immediately but the worker can still write until close.
+      this.#releaseCopies();
       // A successful intermediate turn says nothing about a later background crash.
       if (!this.#finished && code === 0) this.#completed?.();
       if (!this.#finished) this.#tell(reply => reply.fail(code === 0
@@ -585,6 +621,8 @@ type Chats = {
 
 /** The session's id, which starts the id of each of its chats. */
 const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
+/** Run.call uses call_ followed by a UUID. Other providers can also use the call_ prefix. */
+const BRIDGE_CALL = /^call_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 export class ClaudeCode {
   readonly #folder: string;
@@ -660,6 +698,7 @@ export class ClaudeCode {
     if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return send(res, 401);
     if (gated) {
       if (req.method !== 'POST') return send(res, 405);
+      gated.toolStarted();
       const parts: Buffer[] = [];
       for await (const part of req) parts.push(part);
       return this.#check(gated, JSON.parse(Buffer.concat(parts).toString()), res);
@@ -738,6 +777,10 @@ export class ClaudeCode {
     // Only starting a process needs the project's folders. A running process keeps its original scope.
     // Requests without tools are Mastra's own, such as naming a chat. They stay locked.
     const full = model.endsWith(FULL) && !!request.tools?.length;
+    const last = messages.at(-1);
+    // A tool reply belongs to its waiting worker. After a restart it cannot authorize a new run.
+    if (full && !waiting && last?.role === 'tool' && BRIDGE_CALL.test(last.tool_call_id ?? ''))
+      return new Reply(res, model, stream).fail('The Claude Code run that requested this tool result has ended. Send a new message to continue.');
     const session = sessionOf(thread);
     const copies = full && session ? new CopyUse(session) : undefined;
     let started: Run | undefined;
@@ -827,7 +870,7 @@ export class ClaudeCode {
     const format = ['--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (place) {
       const { resume, save } = this.#recovery.begin(place.chat, { model, tools: run.offered, folders: [place, ...place.others] }, messages);
-      const child = spawn(
+      const launch = (id?: string) => spawn(
         this.#gate.claude ?? join(home, '.local/bin/claude'),
         [
           ...talk,
@@ -836,7 +879,7 @@ export class ClaudeCode {
           // The owner can write while a question waits, so this run can be given more messages.
           ...['--input-format', 'stream-json', '--replay-user-messages'],
           ...place.others.flatMap(({ path }) => ['--add-dir', path]),
-          ...(resume ? ['--resume', resume.id] : []),
+          ...(id ? ['--resume', id] : []),
           ...format,
         ],
         {
@@ -854,7 +897,12 @@ export class ClaudeCode {
         },
       );
       run.ended = save;
-      run.start(child, resume?.input ?? prompt(messages), true);
+      const fresh = () => {
+        const input = prompt(messages);
+        run.start(launch(), input, true);
+      };
+      if (resume) run.start(launch(resume.id), resume.input, true, { id: resume.id, fresh });
+      else fresh();
       run.attach(reply);
       return;
     }
@@ -1017,6 +1065,7 @@ export class ClaudeCode {
     if (method !== 'tools/call') {
       return send(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Not supported' } });
     }
+    run.toolStarted();
     let { name, arguments: given } = params;
     // A tool that was left out of this run cannot be called by its name either.
     if (!run.tools?.some(tool => tool.function.name === name)) {

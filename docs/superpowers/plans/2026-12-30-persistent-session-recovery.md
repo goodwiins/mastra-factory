@@ -54,7 +54,7 @@ assert.equal(moved.resume, undefined)
 
 **Interfaces** Use the checkpoint from Task 1. Extend `Run.start(child: ChildProcess, input: string, open: boolean, retry?: { id: string, fresh: () => void }): void`. A fresh launch shares the original run, reservation, hook setup and HTTP reply. It receives no retry callback.
 
-- [ ] Simulate a missing transcript, generic error, interrupted worker, unfinished approval, partial output and a tool exchange. Confirm that only a definite pre-work miss can start a second process, and an allowed or denied action does not transfer to a later run.
+- [x] Simulate a missing transcript, generic error, interrupted worker, unfinished approval, partial output and a tool exchange. Confirm that only a definite pre-work miss can start a second process, and an allowed or denied action does not transfer to a later run.
 
 ```ts
 assert.deepEqual(attempts.map(a => a.resume), [first.id, undefined])
@@ -63,10 +63,10 @@ assert.equal(afterCrash.resume, undefined)
 assert.equal(orphan.status, 502)
 ```
 
-- [ ] Run `node checks.mjs bridge-recovery`. Expect the missing transcript to return an error before fallback exists.
-- [ ] Recognize a missing conversation for the requested UUID at exit. Reject a retry on other activity, cancellation or failure. Clear first-attempt input tracking before the fresh launch. Keep live tool replies on their existing run and reject orphaned approvals.
-- [ ] Run `node checks.mjs bridge-recovery,bridge-session,bridge-batch,gate,late`. Expect five passing checks with the offline gate defaults.
-- [ ] Explain the restart behavior and commit the fallback and tests locally.
+- [x] Run `node checks.mjs bridge-recovery`. Expect the missing transcript to return an error before fallback exists.
+- [x] Recognize a missing conversation for the requested UUID at exit. Reject a retry on other activity, cancellation or failure. Clear first-attempt input tracking before the fresh launch. Keep live tool replies on their existing run and reject orphaned approvals.
+- [x] Run `node checks.mjs bridge-recovery,bridge-session,bridge-batch,gate,late`. Expect five passing checks with the offline gate defaults.
+- [x] Explain the restart behavior and commit the fallback and tests locally.
 
 ## Final verification
 

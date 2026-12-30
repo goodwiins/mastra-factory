@@ -1,6 +1,6 @@
 /** Restart the real bridge on loopback. Only the CLI is a stand-in, with its own made-up conversations. */
 import assert from 'node:assert/strict';
-import { fork, type ChildProcess } from 'node:child_process';
+import { fork, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -18,21 +18,56 @@ const history = [user('first request'), { role: 'assistant', content: answer }];
 const follow = [...history, user('continue')];
 type Launch = { id: string; resume?: string; input: string };
 
+/** Only run the configured approval hook. The proposed push is data and is never executed. */
+function askGate(id: string) {
+  const settings = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--settings') + 1], 'utf8'));
+  const hook = settings.hooks.PreToolUse[0].hooks[0];
+  const gate = spawnSync('/bin/sh', ['-c', hook.command], {
+    input: JSON.stringify({
+      session_id: id, cwd: process.cwd(), hook_event_name: 'PreToolUse', permission_mode: 'acceptEdits',
+      tool_name: 'Bash', tool_input: { command: 'git push origin HEAD' }, tool_use_id: 'push',
+    }), timeout: 12_000,
+  });
+  assert(gate.status === 0 || gate.status === 2, String(gate.stderr));
+  return gate.status === 0 ? 'allowed' : 'blocked';
+}
+
 async function worker() {
   const data = dirname(process.argv[1]);
   const at = process.argv.indexOf('--resume');
   const resume = at < 0 ? undefined : process.argv[at + 1];
   const id = resume ?? randomUUID();
   const emit = (event: object) => console.log(JSON.stringify({ session_id: id, ...event }));
+  const speak = (text: string) => emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
   for await (const line of createInterface({ input: process.stdin })) {
     const message = JSON.parse(line);
     const input = message.message.content;
     appendFileSync(join(data, 'launches'), JSON.stringify({ id, resume, input }) + '\n');
+    if (input === 'error') {
+      emit({ type: 'result', is_error: true, result: 'model refused', num_turns: 0 });
+      break;
+    }
+    if (input.startsWith('missing') || input.includes('fail twice')) {
+      if (input === 'missing after text') speak('partial');
+      if (input === 'missing after gate') askGate(id);
+      if (input === 'missing after receipt') emit({ type: 'user', uuid: message.uuid, isReplay: true });
+      // The installed CLI reports both this zero-turn result and the same diagnostic on stderr.
+      const diagnostic = 'No conversation found with session ID: ' + id;
+      console.error(diagnostic);
+      if (input !== 'missing stderr only') emit({
+        type: 'result', subtype: 'error_during_execution', startup_failure_reason: 'resume_target_not_found',
+        is_error: true, num_turns: input === 'missing after work' ? 1 : 0, errors: [diagnostic],
+        session_id: input === 'missing other id' ? randomUUID() : id,
+      });
+      process.exitCode = 1;
+      break;
+    }
     emit({ type: 'user', uuid: message.uuid, isReplay: true });
-    emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: answer } } });
-    emit({ type: 'result', is_error: false, usage: {} });
+    speak(input === 'push' ? askGate(id) : answer);
+    emit(input === 'unknown outcome' ? { type: 'result' } : { type: 'result', is_error: false, usage: {} });
     break;
   }
+  process.stdin.destroy();
 }
 
 async function serve(data: string) {
@@ -43,7 +78,7 @@ async function serve(data: string) {
   const port = address.port;
   await new Promise<void>(resolve => free.close(() => resolve()));
   await new ClaudeCode({
-    data, port, secret, gate: { claude: join(data, 'worker.mjs') },
+    data, port, secret, gate: { claude: join(data, 'worker.mjs'), sending: { gh: '/usr/bin/false' } },
     projects: async () => JSON.parse(readFileSync(join(data, 'projects'), 'utf8')),
   }).start();
   process.on('disconnect', () => process.exit(0));
@@ -83,19 +118,28 @@ async function check() {
   async function send(thread: string, messages: readonly object[], stream = false, tool = 'list_cards') {
     const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: 'POST', headers: { authorization: 'Bearer ' + key, 'x-thread-id': thread },
-      body: JSON.stringify({ model: 'sonnet-my-mac', messages, stream, tools: [{ function: { name: tool } }] }),
+      body: JSON.stringify({ model: 'sonnet-my-mac', messages, stream, tools: [tool, 'ask_user'].map(name => ({ function: { name } })) }),
       signal: AbortSignal.timeout(10_000),
     });
     const body = await res.text();
     const events = stream ? body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))) : [JSON.parse(body)];
     const words = events.map(item => (item.choices?.[0]?.delta ?? item.choices?.[0]?.message)?.content).join('');
-    return { status: res.status, words, error: events.at(-1)?.error?.message };
+    const calls = events.flatMap(item => (item.choices?.[0]?.delta ?? item.choices?.[0]?.message)?.tool_calls ?? []);
+    return { status: res.status, words, calls, error: events.at(-1)?.error?.message };
   }
   async function begin(thread: string) {
     const first = await send(thread, [user('first request')], true);
     assert.equal(first.words, answer, first.error);
     assert.equal(latest().resume, undefined);
     return latest();
+  }
+  async function ask(thread: string, prior: object[], choice: 'Allow once' | 'Deny', input = 'push') {
+    const sent = [...prior, user(input)];
+    const { calls, words } = await send(thread, sent, true);
+    assert.equal(calls.length, 1, 'the gate must still ask on a resumed session');
+    assert.equal(calls[0].function.name, 'ask_user');
+    return [...sent, { role: 'assistant', content: words, tool_calls: calls },
+      { role: 'tool', tool_call_id: calls[0].id, content: 'User answered: ' + choice }];
   }
   try {
     await restart();
@@ -170,6 +214,83 @@ async function check() {
     await send(phase, follow, false, 'submit_plan');
     assert.equal(latest().resume, undefined, 'tool scope changed');
     console.log('PASS recovery binds every worktree, its identity, the owner, branch, repository and tools');
+
+    const lost = randomUUID();
+    const stale = await begin(lost);
+    const start = launches().length;
+    const recovered = await send(lost, [...history, user('missing')], true);
+    assert.equal(recovered.words, answer, 'a missing CLI transcript gets one fresh launch');
+    assert(!recovered.error);
+    const attempts = launches().slice(start);
+    assert.deepEqual(attempts.map(a => a.resume), [stale.id, undefined]);
+    assert.equal(attempts[0].input, 'missing');
+    assert.match(attempts[1].input, /<user>\nfirst request\n<\/user>/);
+    assert(attempts[1].input.includes(answer) && attempts[1].input.endsWith('<user>\nmissing\n</user>'));
+    await restart();
+    await send(lost, [...history, user('missing'), { role: 'assistant', content: answer }, user('next')]);
+    assert.equal(latest().resume, attempts[1].id, 'the new conversation replaces the stale one');
+    const older = randomUUID();
+    await begin(older);
+    assert.equal((await send(older, [...history, user('missing stderr only')])).words, answer);
+    assert.equal(latest().resume, undefined);
+    const twice = randomUUID();
+    await begin(twice);
+    const before = launches().length;
+    assert.equal((await send(twice, [...history, user('fail twice')])).status, 502);
+    assert.equal(launches().length, before + 2, 'a failed fresh launch cannot loop');
+    console.log('PASS only a missing transcript gets one fresh attempt, with full history and a new checkpoint');
+
+    for (const reason of ['error', 'missing after text', 'missing after receipt', 'missing after work', 'missing other id', 'missing after gate']) {
+      const thread = randomUUID();
+      const old = await begin(thread);
+      const start = launches().length;
+      const input = reason === 'missing after gate' ? await ask(thread, history, 'Deny', reason) : [...history, user(reason)];
+      assert.equal((await send(thread, input)).status, 502, reason);
+      assert.deepEqual(launches().slice(start).map(a => a.resume), [old.id], reason);
+      await send(thread, follow);
+      assert.equal(latest().resume, undefined, 'the failed resume is spent');
+    }
+    console.log('PASS output, receipt, tool activity, other errors and mismatched IDs rule out automatic retries');
+
+    const gated = randomUUID();
+    const checkpoint = await begin(gated);
+    await restart();
+    const granted = await ask(gated, history, 'Allow once');
+    assert.equal(latest().resume, checkpoint.id);
+    assert.equal((await send(gated, granted, true)).words, 'allowed');
+    await restart();
+    const denied = await ask(gated, [...granted, { role: 'assistant', content: 'allowed' }], 'Deny');
+    assert.equal(latest().resume, checkpoint.id, 'the checkpoint covers the final request with tool results');
+    assert.equal((await send(gated, denied)).words, 'blocked');
+    console.log('PASS a resumed push asks again after Allow once and respects Deny');
+
+    const interrupted = randomUUID();
+    await begin(interrupted);
+    const pending = await ask(interrupted, history, 'Allow once');
+    await restart();
+    const count = launches().length;
+    const orphan = await send(interrupted, pending);
+    assert.equal(orphan.status, 502, 'an answer for a dead worker cannot launch a new one');
+    assert.equal(launches().length, count);
+    assert.equal((await send(interrupted, follow)).words, answer);
+    assert.equal(latest().resume, undefined, 'a mid-turn restart cannot reuse the prior checkpoint');
+    console.log('PASS killing the bridge during approval loses the pending action and retires the old checkpoint');
+
+    const other = await send(randomUUID(), [user('question'), { role: 'tool', tool_call_id: 'call_from_another_provider', content: 'ordinary result' }]);
+    assert.equal(other.words, answer, 'only tool IDs issued by this bridge belong to its dead workers');
+    assert.match(latest().input, /ordinary result/);
+    const uncertain = randomUUID();
+    await send(uncertain, [user('unknown outcome')]);
+    await send(uncertain, [user('unknown outcome'), history[1], user('next')]);
+    assert.equal(latest().resume, undefined, 'a result without success confirmation cannot publish a checkpoint');
+    renameSync(saved, saved + '-off');
+    writeFileSync(saved, 'storage unavailable');
+    const fresh = randomUUID();
+    await begin(fresh);
+    assert.equal((await send(fresh, follow)).words, answer);
+    assert.equal(latest().resume, undefined);
+    assert.match(latest().input, /first request/);
+    console.log('PASS unrelated tool results, incomplete result events and unavailable storage fall back safely');
   } finally {
     await stop();
     rmSync(data, { recursive: true, force: true });

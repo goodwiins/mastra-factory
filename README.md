@@ -47,6 +47,12 @@ In every factory, each `-my-mac` session works in its own Git worktree of the pr
 
 The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed, or another session that worked in it still exists. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
+### Continuing a Claude Code chat
+
+After a `-my-mac` model finishes an answer, you can restart Factory and send your next message in the same chat. Factory checks the history, owner, branch, repositories, worktrees, model and available tools. If they match, it runs `claude --resume` with just your new messages. A changed context starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
+
+A restart still interrupts work in progress. Check `./idle.sh` first. If a run was interrupted, check what it changed before sending a new message. The old worker and any pending approvals are gone. Each new worker gets its own approval gate.
+
 ## On this Mac
 
 The factory and its iPhone link start when you log in, and again after a crash. The server is also restarted when it has answered before and then gives no answer nine times in a row, about 90 seconds. They are two login items:
@@ -158,6 +164,7 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 | `backups` | What `./backup.sh` saved. It holds your keys too |
 | `home` | The home folder of the server, so that it does not find your own logins. Mastra's settings and the [traces](#traces) are in it, under `Library/Application Support/mastracode` |
 | `claude` | Working files of the `claude` runs. Emptied at each start |
+| `claude-resume` | One private checkpoint per completed `-my-mac` chat. It contains a version, a Claude conversation ID and a signature. The conversation itself stays with Claude Code. Removing these checkpoints while Factory is stopped makes the next turns use Factory history |
 | `sandboxes`, `locks` | The folder and the lock of each session |
 | `mirrors` | Git copies of your projects that sessions read |
 | `outbox` | What sessions pushed. It is still only on this Mac |
