@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { CopyUse } from './mastra/copy-use.js';
 import { mirror } from './mastra/locked-sandbox.js';
 import * as copies from './mastra/worktree.js';
 
@@ -210,8 +211,22 @@ try {
   const without = (...deleted: number[]) => async ({ session }: { session: string }) => !deleted.map(id).includes(session);
   assert.deepEqual(await sweep(project, without(15)), []);
   assert(existsSync(reviewed));
-  assert.deepEqual(await sweep(project, without(15, 16)), [reviewed]);
   console.log('PASS a copy stays while a second session that worked in it exists, also on a commit without a branch');
+
+  const parent = new CopyUse(card.id), side = new CopyUse(card.id);
+  await copies.copiesFor([project], card, FIRST, parent);
+  await copies.copiesFor([project], card, FIRST, side);
+  parent.release();
+  assert.deepEqual(await sweep(project, without(15, 16)), []);
+  assert(existsSync(reviewed));
+  side.release();
+  assert.deepEqual(await sweep(project, without(15, 16)), [reviewed]);
+  console.log('PASS a side chat keeps the worktree reserved when its parent finishes');
+
+  const unavailable = { id: id(22), branch: 'factory/no-base' };
+  await assert.rejects(copies.copiesFor([{ ...project, base: 'missing-base' }], unavailable, FIRST, new CopyUse(unavailable.id)), /no branch missing-base/);
+  assert(!CopyUse.busy([join(main, '.claude/worktrees/factory-' + unavailable.id)]));
+  console.log('PASS failed worktree creation releases the reservation');
 
   // NOUS: the main folder is on an old commit that ignores these files, while newer branches keep some of them in Git.
   const item = { id: id(14), branch: 'factory/item-14' }, newer = await copyFor(project, item);

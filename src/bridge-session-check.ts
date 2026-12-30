@@ -1,12 +1,14 @@
 /** Exercise the Claude Code bridge on loopback with a local stand-in. No model or project credentials. */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeCode } from './mastra/claude-code.js';
+import { copiesFor } from './mastra/worktree.js';
 
 const data = mkdtempSync(join(tmpdir(), 'factory-session-'));
 const claude = join(data, 'worker.mjs'), secret = randomUUID();
@@ -95,10 +97,21 @@ function check(name: string, passed: boolean, detail: unknown) {
   if (!passed) bad++;
   console.log(passed ? 'PASS' : 'FAIL', name, passed ? '' : detail);
 }
+const git = (path: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-C', path, '-c', 'user.name=Fixture',
+  '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+const skill = '.claude/skills/demo/SKILL.md';
+let beforeLaunch: (() => Promise<void>) | undefined;
 try {
   await new ClaudeCode({
     data, port, secret, gate: { claude },
-    projects: async id => folders.get(id)!.map(name => ({ name, path: join(data, name), main: join(data, 'main', name) })),
+    projects: async (id, use) => {
+      const names = folders.get(id)!;
+      if (!names[0].startsWith('repo-')) return names.map(name => ({ name, path: join(data, name), main: join(data, 'main', name) }));
+      const projects = names.map(name => ({ name, path: join(data, name), base: 'main' }));
+      const paths = await copiesFor(projects, { id, branch: 'factory/shared' }, data, use);
+      await beforeLaunch?.();
+      return projects.map(({ name, path }, index) => ({ name, main: path, path: paths[index] }));
+    },
     chats: {
       status: async () => [], close: async () => false, runs: () => true,
       listen: (id, _thread, came) => { listeners.set(id, came); return () => { listeners.delete(id); }; },
@@ -119,6 +132,50 @@ try {
   check('same model continues without a notice', finished.words === 'answered on sonnet', finished);
   const released = await send(other, 'hello');
   check('completed worker releases the copies', released.words === 'answered on sonnet', released);
+
+  // A rejected start used to refresh files and append its id to the active
+  // worker's Git records before the bridge noticed that it was busy.
+  const active = session('repo-a', 'repo-b'), reversed = session('repo-b', 'repo-a'), partial = session('repo-c', 'repo-b');
+  for (const name of ['repo-a', 'repo-b', 'repo-c']) {
+    const path = join(data, name);
+    git(path, 'init', '-q', '-b', 'main');
+    writeFileSync(join(path, '.gitignore'), '.claude/skills/\n.claude/worktrees/\n');
+    git(path, 'add', '.gitignore');
+    git(path, 'commit', '-qm', 'initial');
+    mkdirSync(join(path, '.claude/skills/demo'), { recursive: true });
+    writeFileSync(join(path, skill), 'v1');
+  }
+  await begin(active);
+  const shared = join(data, 'repo-b/.claude/worktrees/factory-' + active);
+  const users = join(git(shared, 'rev-parse', '--absolute-git-dir'), 'used-by-sessions');
+  const carried = join(shared, skill);
+  assert.equal(readFileSync(carried, 'utf8'), 'v1');
+  rmSync(join(data, 'repo-b', skill));
+  for (const id of [session('repo-a', 'repo-b'), reversed, partial]) {
+    const denied = await send(id, 'hello');
+    check('the busy worker keeps its skill and session record', denied.status === 502 && /Another session/.test(denied.error) &&
+      existsSync(carried) && readFileSync(carried, 'utf8') === 'v1' && readFileSync(users, 'utf8') === active + '\n', denied);
+  }
+  check('a partial conflict creates no other worktree', !existsSync(join(data, 'repo-c/.claude/worktrees')), partial);
+  assert.equal((await send(active, 'finish')).finish, 'stop');
+  const resumed = await send(reversed, 'hello');
+  check('after release the next session can refresh the shared copy',
+    resumed.finish === 'stop' && !existsSync(carried) && readFileSync(users, 'utf8') === active + '\n' + reversed + '\n', resumed);
+
+  // Force a second start between reserving the worktrees and registering the worker.
+  const racing = session('repo-b', 'repo-a');
+  beforeLaunch = async () => {
+    beforeLaunch = undefined;
+    writeFileSync(join(data, 'repo-b', skill), 'v2');
+    const denied = await send(racing, 'hello', 'sonnet-my-mac', true);
+    check('a simultaneous start cannot enter while the first worker is being prepared',
+      /Another session/.test(denied.error) && !existsSync(carried) && !readFileSync(users, 'utf8').includes(racing), denied);
+    throw new Error('Simulated launch failure');
+  };
+  const failed = await send(session('repo-a', 'repo-b'), 'hello');
+  const retried = await send(racing, 'hello');
+  check('a failed start releases both reservations', /Simulated launch failure/.test(failed.error) &&
+    retried.finish === 'stop' && readFileSync(carried, 'utf8') === 'v2', { failed, retried });
 
   for (const stream of [false, true]) {
     const nested = await send(session('nested'), 'nested', 'sonnet-my-mac', stream);

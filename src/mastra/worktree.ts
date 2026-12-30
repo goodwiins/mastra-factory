@@ -12,6 +12,7 @@ import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 
+import { CopyUse } from './copy-use.js';
 import { mirror } from './locked-sandbox.js';
 
 const run = promisify(execFile);
@@ -45,7 +46,7 @@ const maker = async (copy: string) => join((await git(copy, 'rev-parse', '--abso
  * Where a copy lists the sessions that worked in it. A card has one copy, so a second session works in the first
  * one's. The branch does not always show that: for a review, the copy can be on a commit without a branch.
  */
-const users = async (copy: string) => join(dirname(await maker(copy)), 'used-by-sessions');
+const users = (note: string) => join(dirname(note), 'used-by-sessions');
 const lines = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
 
 /** The project's worktrees, the main folder first. */
@@ -58,11 +59,13 @@ async function entries(main: string): Promise<Entry[]> {
   });
 }
 
-// Finding a copy and making one must not overlap for the same project.
-const queues = new Map<string, Promise<unknown>>();
-function inTurn<T>(main: string, work: () => Promise<T>): Promise<T> {
-  const next = (queues.get(main) ?? Promise.resolve()).then(work, work);
-  queues.set(main, next.catch(() => {}));
+// Queue the whole group in one synchronous step. Requests in opposite orders
+// wait on the same predecessor and never hold one project while awaiting another.
+const queues = new Map<string, Promise<void>>();
+function inTurn<T>(mains: string[], work: () => Promise<T>): Promise<T> {
+  const next = Promise.all(mains.map(main => queues.get(main))).then(work);
+  const done = next.then(() => {}, () => {});
+  for (const main of mains) queues.set(main, done);
   return next;
 }
 
@@ -138,8 +141,8 @@ async function carry(main: string, copy: string, record: string, owned: boolean)
 
 /** Reuse the sandbox's choice of the newer download or origin. Import only
  * missing objects from that local mirror, leaving the owner's refs and FETCH_HEAD alone. */
-async function startPoint(project: Source, factory: string, branch: string, base: string) {
-  const main = project.path;
+async function startPoint(project: Source, factory: string, branch: string) {
+  const { path: main, base } = project;
   if (existsSync(join(factory, 'mirrors', `${project.name}.git`, 'HEAD'))) {
     const folder = await mirror(factory, project, true);
     for (const name of [branch, base]) {
@@ -158,47 +161,78 @@ async function startPoint(project: Source, factory: string, branch: string, base
   throw new Error(`${project.name} has no branch ${base}.`);
 }
 
-/** The folder where this session works on this project. Made when it is not there yet. `factory` is this factory's data folder. */
-export function copyFor(project: Source, session: { id: string; branch: string; base?: string }, factory: string): Promise<string> {
-  const main = realpathSync(project.path);
-  return inTurn(main, async () => {
-    const { id, branch } = session;
-    if (!SESSION.test(id)) throw new Error('Unexpected session id.');
-    if (!(await works(main, 'check-ref-format', '--branch', branch))) throw new Error('Unexpected branch name.');
-    const own = join(main, '.claude', 'worktrees', `factory-${id}`);
-    const all = await entries(main);
-    const known = all.find(({ path }) => path === own);
-    let copy = own;
-    if (known && existsSync(own)) {
-      // A review can deliberately be detached. A different named branch is never this card's.
-      if (known.branch && known.branch !== branch) {
-        throw new Error(`${own} is on ${known.branch}. Save your changes and switch it back to ${branch}, then send the message again.`);
-      }
-    } else {
-      if (!known && existsSync(own)) throw new Error(`${own} is there, but it is not a worktree of ${project.name}.`);
-      const holder = all.find(entry => entry.branch === branch && entry.path !== own);
-      if (holder?.path === all[0].path) {
-        throw new Error(`The branch ${branch} is checked out in the main folder of ${project.name}. Switch that folder to ${project.base}, then send the message again.`);
-      }
-      if (holder && existsSync(holder.path)) copy = realpathSync(holder.path);
-      else {
+type Session = { id: string; branch: string };
+
+/** Locate a session's copy without creating worktrees, fetching, or writing to them. */
+async function planCopy(project: Source, { id, branch }: Session, factory: string) {
+  const main = project.path;
+  if (!(await works(main, 'check-ref-format', '--branch', branch))) throw new Error('Unexpected branch name.');
+  const own = join(main, '.claude', 'worktrees', `factory-${id}`);
+  const all = await entries(main);
+  const known = all.find(({ path }) => path === own);
+  let copy = own;
+  let create: (() => Promise<void>) | undefined;
+  if (known && existsSync(own)) {
+    // A review can deliberately be detached. A different named branch is never this card's.
+    if (known.branch && known.branch !== branch) {
+      throw new Error(`${own} is on ${known.branch}. Save your changes and switch it back to ${branch}, then send the message again.`);
+    }
+  } else {
+    if (!known && existsSync(own)) throw new Error(`${own} is there, but it is not a worktree of ${project.name}.`);
+    const holder = all.find(entry => entry.branch === branch && entry.path !== own);
+    if (holder?.path === all[0].path) {
+      throw new Error(`The branch ${branch} is checked out in the main folder of ${project.name}. Switch that folder to ${project.base}, then send the message again.`);
+    }
+    if (holder && existsSync(holder.path)) copy = realpathSync(holder.path);
+    else {
+      create = async () => {
         // `-f` only takes over an entry whose folder is gone.
         const again = known || holder ? ['-f'] : [];
         if (await tip(main, `refs/heads/${branch}`)) await git(main, 'worktree', 'add', '-q', ...again, own, branch);
         else {
-          const from = await startPoint(project, factory, branch, session.base ?? project.base);
+          const from = await startPoint(project, factory, branch);
           await git(main, 'worktree', 'add', '-q', '--no-track', ...again, '-b', branch, own, from);
         }
-      }
+      };
     }
+  }
+  const prepare = async () => {
+    await create?.();
     const note = await maker(copy);
     const owned = existsSync(note) && readFileSync(note, 'utf8') === factory;
     if (copy === own && !existsSync(note)) writeFileSync(note, factory);
-    const list = join(dirname(note), 'used-by-sessions');
+    const list = users(note);
     if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
     await carry(main, copy, join(dirname(list), 'factory-carried.json'), owned);
-    return copy;
+  };
+  return { copy, prepare };
+}
+
+/** Reserve all copies together before even one of them is touched. The bridge
+ * holds its reservation through the worker's lifetime. Standalone callers only
+ * need it during preparation. */
+export async function copiesFor(projects: Source[], session: Session, factory: string, use?: CopyUse): Promise<string[]> {
+  if (!SESSION.test(session.id) || (use && use.session !== session.id)) throw new Error('Unexpected session id.');
+  const mains = projects.map(project => realpathSync(project.path));
+  if (new Set(mains).size !== mains.length) throw new Error('Two projects share the same folder.');
+  return inTurn(mains, async () => {
+    const plans = await Promise.all(projects.map((project, i) => planCopy({ ...project, path: mains[i] }, session, factory)));
+    const paths = plans.map(plan => plan.copy);
+    const reservation = use ?? new CopyUse(session.id);
+    reservation.reserve(paths);
+    // A failed preparation must not release a sibling's copy while it is still writing.
+    const results = await Promise.allSettled(plans.map(plan => plan.prepare()));
+    const failure = results.find(result => result.status === 'rejected');
+    if (!use || failure) reservation.release();
+    if (failure) throw failure.reason;
+    return paths;
   });
+}
+
+/** The folder where this session works on one project. */
+export async function copyFor(project: Source, session: Session & { base?: string }, factory: string): Promise<string> {
+  const [copy] = await copiesFor([{ ...project, base: session.base ?? project.base }], session, factory);
+  return copy;
 }
 
 /**
@@ -209,13 +243,13 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
  */
 export function sweep(project: Source, live: (what: { session: string; branch?: string }) => Promise<boolean>, factory: string): Promise<string[]> {
   const main = realpathSync(project.path);
-  return inTurn(main, async () => {
+  return inTurn([main], async () => {
     const removed: string[] = [];
     const all = await entries(main);
     for (const { path, branch } of all) {
       const session = basename(path).replace(/^factory-/, '');
       if (dirname(path) !== join(main, '.claude', 'worktrees') || !basename(path).startsWith('factory-') || !SESSION.test(session)) continue;
-      if (!existsSync(path)) continue;
+      if (!existsSync(path) || CopyUse.busy([path])) continue;
       const note = await maker(path);
       if (!existsSync(note)) {
         // A copy from before these notes. The factory that has its session takes it over now, and can remove it later.
@@ -223,7 +257,7 @@ export function sweep(project: Source, live: (what: { session: string; branch?: 
         continue;
       }
       if (readFileSync(note, 'utf8') !== factory || (await live({ session, branch }))) continue;
-      const others = await Promise.all(lines(await users(path)).map(other => live({ session: other })));
+      const others = await Promise.all(lines(users(note)).map(other => live({ session: other })));
       if (others.includes(true)) continue;
       // Git does not look into ignored folders. It would delete a worktree that an agent made in there, with unsaved files.
       if (all.some(other => other.path.startsWith(path + sep) && existsSync(other.path))) continue;

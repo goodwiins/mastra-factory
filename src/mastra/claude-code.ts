@@ -32,12 +32,14 @@ import type { FactoryStorage } from '@mastra/core/storage';
 import type { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 
 import type { ChatLine } from './chats.js';
+import { CopyBusy, CopyUse } from './copy-use.js';
 import { outgoing, type Options as Sending, type Outgoing } from './outgoing.js';
 import { autoRisk, blockedReason, question, risk } from './risk.js';
 
 const NAME = 'Claude Code';
 /** `main` is the project's real folder when `path` is the session's own copy of it, and `base` the branch that copy starts from. */
 type Folder = { name: string; path: string; main?: string; base?: string };
+type Projects = (session: string, use: CopyUse) => Promise<Folder[]>;
 type Place = { chat: string; session: string; path: string; main?: string; base?: string; others: Folder[]; mains: string[] };
 
 const FULL = '-my-mac';
@@ -290,10 +292,8 @@ class Run {
   #finished = false;
   /** Claude Code has ended, but what it said last has not reached the chat yet. */
   #over = false;
-  /** Whether it can still change files. A run can stay after that: until its process ends, or for a late answer. */
-  get working() {
-    return !this.#finished && !this.#over;
-  }
+  /** Kept during background work, including a wait for the owner's reply. */
+  copies?: CopyUse;
 
   constructor(
     readonly model: string,
@@ -371,6 +371,7 @@ class Run {
       if (event.type !== 'result' || nested) return;
       const end = () => {
         this.#finished = true;
+        this.copies?.release();
         if (!event.is_error) this.ended?.();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
@@ -562,7 +563,7 @@ export class ClaudeCode {
   /** Signs what the owner always allows. Unlike `#key`, no agent is ever given it. */
   readonly #sign: (text: string) => string;
   readonly #runs = new Map<string, Run>();
-  readonly #projects: (session: string) => Promise<Folder[]>;
+  readonly #projects: Projects;
   /** Per chat: the Claude Code conversation to go on with, and how its last answer ended. */
   readonly #conversations = new Map<string, { id: string; tail: string }>();
   readonly #data: string;
@@ -573,7 +574,7 @@ export class ClaudeCode {
   /** The gate script, the `claude` it is for, how long it waits for the owner and how long a run does. Tests give their own. */
   readonly #gate: { script?: string; claude?: string; wait: number; hold: number; settings?: object; mode: string; sending?: Sending };
 
-  constructor({ data, secret, port, projects, gate, chats }: { data: string; secret: string; port: number; projects: (session: string) => Promise<Folder[]>; gate?: { script?: string; claude?: string; wait?: number; hold?: number; settings?: object; mode?: string; sending?: Sending }; chats?: Chats }) {
+  constructor({ data, secret, port, projects, gate, chats }: { data: string; secret: string; port: number; projects: Projects; gate?: { script?: string; claude?: string; wait?: number; hold?: number; settings?: object; mode?: string; sending?: Sending }; chats?: Chats }) {
     this.#chats = chats;
     this.#projects = projects;
     this.#data = data;
@@ -707,30 +708,54 @@ export class ClaudeCode {
     // Only starting a process needs the project's folders. A running process keeps its original scope.
     // Requests without tools are Mastra's own, such as naming a chat. They stay locked.
     const full = model.endsWith(FULL) && !!request.tools?.length;
-    const place = full ? await this.#place(thread) : undefined;
-    if (res.destroyed) return;
-    const reply = new Reply(res, model, stream);
-    if (full && !place) return reply.fail('Claude Code found no project folder for this chat.');
-    const script = this.#gate.script;
-    if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
-    // Two sessions of one card share its copy, but never work in it at the same time. What one left running in the
-    // background counts too, also a command: it can still write files there, and it can be another agent.
-    const folders = new Set(place ? [place.path, ...place.others.map(other => other.path)] : []);
-    if (place?.main && [...this.#runs.values()].some(other => other.working && other.session !== place.session && other.folders.some(path => folders.has(path)))) {
-      return reply.fail("Another session of this card is working in the same copy. Wait until it is done. Or open its chat, and answer its question or press Stop while it works. Then send the message again.");
+    const session = sessionOf(thread);
+    const copies = full && session ? new CopyUse(session) : undefined;
+    let started: Run | undefined;
+    try {
+      const place = copies && await this.#place(thread, copies);
+      if (res.destroyed) return;
+      const folders = place ? [place.path, ...place.others.map(other => other.path)] : [];
+      // Worktrees are already reserved by copiesFor. Also protect providers
+      // that return prepared folders directly.
+      if (place?.main) copies?.reserve(folders);
+      const reply = new Reply(res, model, stream);
+      if (full && !place) return reply.fail('Claude Code found no project folder for this chat.');
+      const script = this.#gate.script;
+      if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
+      waiting?.stop();
+      // A new message in a chat ends what the chat was doing, including a question that waits for an answer.
+      if (place) for (const other of [...this.#runs.values()]) if (other.chat === place.chat) other.stop();
+      const files = mkdtempSync(join(this.#folder, 'run-'));
+      const plans = ['write_file', 'submit_plan'].every(name => request.tools?.some(tool => tool.function.name === name));
+      const tools = full ? [...request.tools!.filter(tool => !COPY_TOOLS.test(tool.function.name)), ...(plans ? [WRITE_PLAN] : [])] : request.tools;
+      const run: Run = new Run(model, tools, kept => {
+        copies?.release();
+        if (!kept) this.#runs.delete(run.id);
+        rmSync(files, { recursive: true, force: true });
+      }, this.#gate.hold);
+      started = run;
+      run.copies = copies;
+      run.session = session;
+      run.folders = folders;
+      run.offered = offered;
+      run.given = since;
+      this.#runs.set(run.id, run);
+      this.#launch(request, reply, files, run, place);
+    } catch (error) {
+      started?.stop();
+      if (error instanceof CopyBusy) {
+        if (!res.destroyed) new Reply(res, model, stream).fail(error.message);
+        return;
+      }
+      throw error;
+    } finally {
+      if (!started) copies?.release();
     }
-    waiting?.stop();
-    // A new message in a chat ends what the chat was doing, including a question that waits for an answer.
-    if (place) for (const other of [...this.#runs.values()]) if (other.chat === place.chat) other.stop();
-    const files = mkdtempSync(join(this.#folder, 'run-'));
-    const plans = ['write_file', 'submit_plan'].every(name => request.tools?.some(tool => tool.function.name === name));
-    const tools = full ? [...request.tools!.filter(tool => !COPY_TOOLS.test(tool.function.name)), ...(plans ? [WRITE_PLAN] : [])] : request.tools;
-    const run: Run = new Run(model, tools, kept => {
-      if (!kept) this.#runs.delete(run.id);
-      rmSync(files, { recursive: true, force: true });
-    }, this.#gate.hold);
-    run.session = sessionOf(thread);
-    this.#runs.set(run.id, run);
+  }
+
+  #launch(request: Request, reply: Reply, files: string, run: Run, place?: Place) {
+    const { messages, model } = request;
+    const script = this.#gate.script;
     const system = messages.filter(({ role }) => role === 'system' || role === 'developer').map(text).join('\n\n');
     const mcp = {
       mcpServers: {
@@ -752,11 +777,8 @@ export class ClaudeCode {
     writeFileSync(join(files, 'mcp.json'), JSON.stringify(mcp), { mode: 0o600 });
     if (place) {
       run.chat = place.chat;
-      run.offered = offered;
-      run.folders = [...folders];
       run.mains = place.mains;
       run.main = place.main;
-      run.given = since;
       run.goesOn = () => this.#chats?.runs?.(place.session, place.chat) ?? false;
       run.listen = came => this.#chats?.listen?.(place.session, place.chat, came) ?? (() => {});
       // These settings are for this run only. They add the gate beside the owner's own hooks, and
@@ -844,10 +866,9 @@ export class ClaudeCode {
    * records say which project a chat belongs to, so nothing written in a chat can change it.
    * A chat's side conversations start with the chat's id.
    */
-  async #place(thread: unknown): Promise<Place | undefined> {
-    const session = sessionOf(thread);
-    if (!session) return undefined;
-    const [first, ...others] = await this.#projects(session);
+  async #place(thread: unknown, copies: CopyUse): Promise<Place | undefined> {
+    const { session } = copies;
+    const [first, ...others] = await this.#projects(session, copies);
     if (!first) return undefined;
     const mains = [first, ...others].flatMap(({ main }) => main ?? []);
     return { chat: String(thread), session, path: first.path, main: first.main, base: first.base, others, mains };

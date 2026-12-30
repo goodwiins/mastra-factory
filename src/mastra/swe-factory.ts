@@ -25,7 +25,8 @@ import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
 import { Merger, mergeMode, mergeSetting } from './merge.js';
 import { LocalReviews, ReviewBoardEngine, selectedSources } from './review.js';
-import { copyFor, sweep } from './worktree.js';
+import type { CopyUse } from './copy-use.js';
+import { copiesFor, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
@@ -363,17 +364,12 @@ export class SweFactory implements FactoryIntegration {
    * Where a `-my-mac` chat works: in its own copy of each of those projects. `main` is the project's real folder.
    * This makes the copies that are missing, so only starting an agent may call it.
    */
-  async placesOf(sessionId: string): Promise<(Profile & { main: string })[]> {
-    const session = await this.#control.sessions.getBySessionId(sessionId);
-    if (!session) return [];
-    return Promise.all(
-      (await this.projectsOf(sessionId)).map(async (project, index) => {
-        // The session's base branch is one of its own project. Another project starts from its own.
-        const base = (index ? undefined : session.baseBranch) ?? project.base;
-        const path = await copyFor(project, { id: sessionId, branch: session.branch, base }, realpathSync(this.#data));
-        return { ...project, base, path, main: project.path };
-      }),
-    );
+  async placesOf(sessionId: string, use?: CopyUse): Promise<(Profile & { main: string })[]> {
+    const found = await this.#repositoriesOf(sessionId);
+    if (!found) return [];
+    const projects = found.repositories.map(({ project }) => project);
+    const paths = await copiesFor(projects, { id: sessionId, branch: found.session.branch }, realpathSync(this.#data), use);
+    return projects.map((project, i) => ({ ...project, path: paths[i], main: project.path }));
   }
 
   /** Removes the clean copies of deleted sessions, in every project. */
