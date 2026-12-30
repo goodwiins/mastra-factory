@@ -339,8 +339,8 @@ class Run {
     // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
     let worked = false;
     createInterface({ input: child.stdout! }).on('line', line => {
-      // A result flushed during shutdown must not release a live worker's copies.
-      if (this.#killTimer) return;
+      // Output after a terminal result or Stop must not release a live worker's copies.
+      if (this.#finished || this.#killTimer) return;
       let event;
       try {
         event = JSON.parse(line);
@@ -387,7 +387,9 @@ class Run {
       if (event.type !== 'result' || nested) return;
       const end = () => {
         this.#finished = true;
-        this.#releaseCopies();
+        // A failed turn can still have background writers. In that case
+        // only the child's close event can release its worktrees.
+        if (!background.length) this.#releaseCopies();
         if (!event.is_error) this.ended?.();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;

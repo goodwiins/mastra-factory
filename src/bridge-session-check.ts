@@ -35,7 +35,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (value === 'unread') break;
   emit({ ...message, isReplay: true });
   if (value === 'unfinished') break;
-  if (value === 'stopping' || value === 'stubborn') {
+  if (value === 'stopping' || value === 'stubborn' || value === 'background-error') {
     process.on('SIGTERM', () => {
       if (value === 'stopping') result();
       writeFileSync('signalled', '');
@@ -43,6 +43,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     writeFileSync('ready', String(process.pid));
     setTimeout(() => process.exit(1), 15_000);
     setInterval(() => { if (existsSync('exit-now')) process.exit(0); }, 10);
+    if (value === 'background-error') {
+      tasks([{ description: 'still writing' }]);
+      emit({ type: 'result', is_error: true, result: 'failed turn' });
+    }
     continue;
   }
   if (value === 'begin' || value === 'quiet') {
@@ -174,6 +178,19 @@ try {
       writeFileSync(join(folder, 'exit-now'), '');
     }
   }
+
+  const failedWorker = session('background-error', 'shared'), retry = session('shared');
+  const failure = await send(failedWorker, 'background-error');
+  try {
+    assert.match(failure.error, /failed turn/);
+    const denied = await send(retry, 'hello');
+    check('a failed turn keeps its copies while background tasks run',
+      denied.status === 502 && /Another session/.test(denied.error), denied);
+  } finally {
+    writeFileSync(join(data, 'background-error', 'exit-now'), '');
+  }
+  await waitFor(() => !CopyUse.busy([join(data, 'shared')]));
+  assert.equal((await send(retry, 'hello')).finish, 'stop');
 
   // An invalid folder throws synchronously in spawn. A missing folder
   // returns a child which then emits error and close.

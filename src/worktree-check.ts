@@ -192,6 +192,25 @@ try {
   assert.equal(readFileSync(skill(one, 'c.md'), 'utf8'), 'session edit');
   console.log('PASS an interrupted refresh recovers completed copies and preserves session edits');
 
+  const shapes = ['shape', 'edited-shape', 'tracked-shape'];
+  for (const name of shapes) writeFileSync(skill(main, name), 'single file');
+  await sync();
+  writeFileSync(skill(one, 'edited-shape'), 'session version');
+  git(one, 'add', '-f', '.claude/skills/one/tracked-shape');
+  for (const name of shapes) {
+    rmSync(skill(main, name));
+    mkdirSync(skill(main, name));
+    writeFileSync(skill(main, name + '/SKILL.md'), 'replacement');
+  }
+  await sync();
+  assert.equal(readFileSync(skill(one, 'shape/SKILL.md'), 'utf8'), 'replacement');
+  assert.equal(readFileSync(skill(one, 'edited-shape'), 'utf8'), 'session version');
+  assert.equal(readFileSync(skill(one, 'tracked-shape'), 'utf8'), 'single file');
+  for (const name of shapes) rmSync(skill(main, name), { recursive: true });
+  await sync();
+  assert(!existsSync(skill(one, 'shape/SKILL.md')));
+  console.log('PASS a file becomes a full skill directory on the first refresh, except for edited and tracked files');
+
   assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
   const older = join(main, '.worktrees/card');
   git(main, 'worktree', 'add', '-q', '-b', 'factory/linear-old', older);
