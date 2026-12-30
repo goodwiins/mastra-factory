@@ -8,13 +8,15 @@ import { readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { fillIn, parse, risk, secretFile, visible, type Where } from './risk.js';
+import { apart, fillIn, parse, plainSed, risk, secretFile, unambiguous, visible, type Where, sharing } from './risk.js';
 
 const run = promisify(execFile);
 const GITHUB = /^(?:https:\/\/(?:[^@/\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+?)(?:\.git)?\/?$/;
 /** Commands that may stand beside a push, because they do not change what it sends. */
-const BESIDE = /^(cd|:|echo|printf|true|tail|head|cat|grep|wc|sed|sleep)$/;
+const BESIDE = /^(cd|:|echo|printf|true|tail|head|cat|grep|wc|sleep)$/;
 const GIT_BESIDE = /^(status|log|show|diff|rev-parse|rev-list|ls-remote|ls-files|describe)$/;
+/** A `cd` that moves the folder for all that follows: the first command, outside of brackets, and with no pipe or `&` behind it. */
+const MOVES_ALL = /^\s*cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|()<>"'`$])+\s*(?:&&|;|\n)/;
 const PUSH_QUIET = /^(-u|--set-upstream|-v|--verbose|-q|--quiet|--progress|--no-progress|--porcelain|--no-verify|--verify)$/;
 const PUSH_FORCE = /^(-f|--force|--force-with-lease(=.*)?|--force-if-includes)$/;
 /** The branches that cards work on. */
@@ -72,7 +74,13 @@ async function aboutRepository(github: string, { gh = 'gh' }: Options) {
  * beside it could change what goes out.
  */
 function find(text: string, where: Where): { kind: 'push' | 'gh'; args: string[]; folder: string; plain: boolean } | 'mixed' | undefined {
-  const commands = parse(fillIn(text));
+  // Each `gh` command here is judged once more. Together they get half a second, and what is not judged by then counts as one that publishes.
+  where = sharing(where, 500);
+  // The program comes first, also when a redirect was written before it.
+  const filled = fillIn(text), commands = parse(filled)?.map(words => {
+    const { own, files } = apart(words);
+    return [...own, ...files];
+  });
   if (!commands) return undefined;
   const publishes = (words: string[]) => {
     const name = words[0]?.split('/').pop();
@@ -87,6 +95,8 @@ function find(text: string, where: Where): { kind: 'push' | 'gh'; args: string[]
     const [first, ...rest] = words[0] === '|' ? words.slice(1) : words;
     if (first === 'cd') {
       if (rest.length !== 1 || /[$`*?~-]/.test(rest[0][0] ?? '$') || /[$`]/.test(rest[0])) return undefined;
+      // Any other one may not move the push, which then runs in another folder than the one shown.
+      if (words !== commands[0] || !MOVES_ALL.test(text.replace(/^\s*\(([^()]*)\)\s*$/, '$1'))) return 'mixed';
       folder = resolve(folder, rest[0]);
     }
   }
@@ -94,11 +104,12 @@ function find(text: string, where: Where): { kind: 'push' | 'gh'; args: string[]
     if (words === found[0]) continue;
     const [first = '', ...rest] = words[0] === '|' ? words.slice(1) : words;
     if (words.includes('>') || words.includes('>>')) return 'mixed';
-    if (!(BESIDE.test(first) || /^\w+=/.test(first) || (first === 'git' && GIT_BESIDE.test(rest[0] ?? '')) || (first === 'gh' && !publishes(words)))) return 'mixed';
+    // `sed` can write files, also the settings of git, so its script has to be one that only shows text.
+    if (!(BESIDE.test(first) || (first === 'sed' && plainSed(rest)) || [first, ...rest].every(word => /^\w+=/.test(word)) || (first === 'git' && GIT_BESIDE.test(rest[0] ?? '')) || (first === 'gh' && !publishes(words)))) return 'mixed';
   }
   const [name, ...args] = found[0];
   // "Always allow" looks at the push alone, so nothing beside it may read or do anything.
-  const plain = commands.every(words => {
+  const plain = unambiguous(filled) && commands.every(words => {
     if (words === found[0]) return !words.some((word, i) => /^[<>]+$/.test(word) && words[i + 1] !== '/dev/null');
     const [first, ...rest] = words[0] === '|' ? words.slice(1) : words;
     if (words[0] === '|') return /^(tail|head|cat)$/.test(first) && rest.every(word => /^-[\w=]+$|^\d+$/.test(word));
@@ -107,18 +118,8 @@ function find(text: string, where: Where): { kind: 'push' | 'gh'; args: string[]
   return { kind: name.split('/').pop() === 'gh' ? 'gh' : 'push', args, folder, plain };
 }
 
-/** Takes redirections such as `2>&1` out of the words of a command. */
-function withoutRedirects(args: string[]) {
-  const kept: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (/^[<>]+$/.test(args[i])) i++;
-    else kept.push(args[i]);
-  }
-  return kept;
-}
-
 async function push(args: string[], folder: string, options: Options): Promise<Outgoing> {
-  const rest = withoutRedirects(args);
+  const rest = apart(args).own;
   while (rest[0] === '-C') (folder = resolve(folder, rest[1] ?? '')), rest.splice(0, 2);
   if (rest.shift() !== 'push') return { facts: UNKNOWN };
   let forced = false, removes = false;
@@ -212,8 +213,72 @@ function draft(rest: string[], file: string | undefined, fileText: string | unde
   return { head: given.get('--head'), text: [...values, fileText ?? ''].join('\n') };
 }
 
+/** Options of `gh pr`, `gh issue` and `gh repo` that stand alone, and those that take the next word, as the help of `gh` lists them. */
+const GH_ALONE =
+  /^--(help|admin|auto|disable-auto|delete-branch|delete-branch-on-merge|merge|rebase|squash|approve|request-changes|create-if-none|delete-last|edit-last|editor|web|yes|undo|draft|dry-run|fill|fill-first|fill-verbose|no-maintainer-edit|checkout|list|remove-(milestone|parent|type)|(accept|allow|enable)-[\w-]+|add-readme|clone|disable-issues|disable-wiki|include-all-branches|internal|private|public|push|force|default-branch-only|unset|view)$/;
+const GH_VALUE =
+  /^--(author-email|body|body-file|match-head-commit|subject|repo|attach|(add|remove)-(assignee|label|project|reviewer|blocked-by|blocking|sub-issue|topic)|base|head|milestone|title|assignee|label|project|recover|reviewer|blocked-by|blocking|parent|type|duplicate-of|reason|branch-repo|name|worktree|default-branch|description|homepage|squash-merge-commit-message|visibility|gitignore|license|source|team|branch|fork-name|org|remote-name)$/;
+/** The commands of `gh` that work on the repository of their folder when nothing else is named. */
+const FOLDER_KINDS = /^(pr|issue|discussion|repo|release|label|run|workflow|cache|ruleset|secret|variable|browse|agent-task)$/;
+/** The letters that stand alone in each command. Every other letter takes a value, which can be tied to it: `-sd`, `-dt x`, `-bx`. */
+const GH_LETTERS: Record<string, string> = {
+  'pr merge': 'dmrs', 'pr review': 'acr', 'pr close': 'd', 'pr revert': 'd', 'pr create': 'defw', 'pr comment': 'ew', 'issue create': 'ew', 'issue comment': 'ew', 'issue develop': 'cl', 'repo create': 'c', 'repo delete': 'y', 'repo archive': 'y', 'repo unarchive': 'y',
+};
+/**
+ * The repository that a `gh` command names as the thing it works on: `gh repo delete a/b`, `gh pr merge https://github.com/a/b/pull/5`. It is
+ * empty when that is another one and not clear, and there is none when the command works on the repository of its folder.
+ */
+function worksOn([kind = '', verb = '', ...words]: string[]): string | undefined {
+  const repo = kind === 'repo', remote = (word: string) => /^(https?:\/\/|github\.com\/)/.test(word);
+  if (!FOLDER_KINDS.test(kind)) return '';
+  if (/^(secret|variable)$/.test(kind) && words.some(word => /^(-[ou]|--(org|user)(=|$))/.test(word))) return '';
+  // An option in front of the verb, as in `gh pr -R a/b merge 5`.
+  if (verb.startsWith('-')) return words.some(remote) ? '' : undefined;
+  if (verb === 'artifact') words = words.slice(1);
+  if (repo ? !/^(delete|archive|unarchive|edit|sync|fork|create|clone|view|set-default)$/.test(verb) : !/^(pr|issue|discussion)$/.test(kind)) return undefined;
+  const address = (word: string) => GITHUB.exec(word)?.[1] ?? /^(?:https?:\/\/)?github\.com\/([\w-]+\/[\w.-]+?)(?:\.git)?(?:[/?#]|$)/.exec(word)?.[1];
+  const letters = GH_LETTERS[`${kind} ${verb}`] ?? '';
+  let at = 0;
+  for (; words[at]?.startsWith('-'); at++) {
+    const option = words[at]!;
+    if (option === '--') {
+      at++;
+      break;
+    }
+    if (!option.startsWith('--')) {
+      const takes = [...option.slice(1)].findIndex(letter => !letters.includes(letter));
+      if (takes >= 0 && takes === option.length - 2) at++;
+    } else if (GH_VALUE.test(option)) at++;
+    else if (!option.includes('=') && !GH_ALONE.test(option)) {
+      // It is not known whether the next word is its value.
+      return repo || words.slice(at + 1).some(remote) ? '' : undefined;
+    }
+  }
+  const word = words[at];
+  if (word === undefined) return repo && verb === 'create' ? '' : undefined;
+  // A word that is only known when it runs can be an address.
+  if (/[$`]/.test(word)) return '';
+  return address(word) ?? (repo ? (/^[\w-]+\/[\w.-]+$/.test(word) ? word : '') : /^https?:\/\//.test(word) ? '' : undefined);
+}
+/**
+ * The repository on GitHub that `gh` takes for a folder. With several remotes that is the one set as the default, or else upstream, github and
+ * origin in this order. There is none when the first of them has an address that is not read, or when it is not clear which one is first.
+ */
+async function folderRepository(folder: string, github: (url: string) => string | undefined): Promise<string | undefined> {
+  const lines = async (...args: string[]) => (await git(folder, args).catch(() => '')).split('\n').filter(Boolean);
+  const first = ['origin', 'github', 'upstream'], rank = (name: string) => -first.indexOf(name.toLowerCase());
+  const remotes = (await lines('remote')).sort((a, b) => rank(a) - rank(b));
+  const address = async (name: string) => github((await lines('remote', 'get-url', name))[0]?.trim() ?? '');
+  const settings = new Map((await lines('config', '--get-regexp', String.raw`^remote\..*\.gh-resolved$`)).map(line => [line.slice(7, line.lastIndexOf('.gh-resolved')), line.slice(line.lastIndexOf('.gh-resolved') + 13).trim()]));
+  const set = remotes.find(name => settings.get(name));
+  if (set !== undefined) {
+    const value = settings.get(set)!;
+    return value === 'base' ? address(set) : /^[\w-]+\/[\w.-]+$/.test(value) ? value : undefined;
+  }
+  return remotes.length > 1 && rank(remotes[0]!) === rank(remotes[1]!) ? undefined : remotes.length ? address(remotes[0]!) : undefined;
+}
 async function github(command: string, args: string[], folder: string, where: Where, options: Options): Promise<Outgoing> {
-  const rest = withoutRedirects(args);
+  const rest = apart(args).own;
   const value = (...flags: string[]) => {
     for (let i = 0; i < rest.length; i++) {
       if (flags.includes(rest[i])) return rest[i + 1];
@@ -222,12 +287,19 @@ async function github(command: string, args: string[], folder: string, where: Wh
     }
     return undefined;
   };
-  let name = /^(?:https:\/\/)?(?:github\.com\/)?([\w-]+\/[\w.-]+)$/.exec(value('-R', '--repo') ?? '')?.[1];
-  if (!name && value('-R', '--repo') === undefined && rest[0] !== 'api') name = (options.github ?? (url => GITHUB.exec(url)?.[1]))((await git(folder, ['remote', 'get-url', 'origin']).catch(() => '')).trim());
+  // A `-R` that is tied to other letters is not read, and then no repository is shown.
+  const tied = rest.find(word => /^-[a-zA-Z]*R./.test(word) || /^-[a-zA-Z]+R$/.test(word));
+  const asked = value('-R', '--repo') ?? (tied === undefined ? undefined : (/^-R(.+)/.exec(tied)?.[1] ?? ''));
+  // `gh pr new` is `gh pr create`.
+  if (rest[1] === 'new') rest[1] = 'create';
+  const target = worksOn(rest);
+  let name = /^(?:https:\/\/)?(?:github\.com\/)?([\w-]+\/[\w.-]+)$/.exec(asked ?? '')?.[1];
+  if (target !== undefined) name = asked === undefined || name === target ? target || undefined : undefined;
+  else if (!name && asked === undefined && rest[0] !== 'api') name = await folderRepository(folder, options.github ?? (url => GITHUB.exec(url)?.[1]));
   const facts = [name ? (await aboutRepository(name, options)).words : ''];
   let inFile: string | undefined, routine: Outgoing['routine'];
   if (rest[0] === 'pr' && rest[1] === 'create') {
-    facts.push(rest.includes('--draft') || rest.includes('-d') ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
+    facts.push(rest.some(word => /^(--draft(=true)?|-[efw]*d[a-zA-Z]*)$/.test(word)) ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
     // `--body "$(cat file)"` hides the text as well.
     const file = value('--body-file', '-F') ?? /--body[= ]\s*"?\$\(\s*cat\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`<)]+))\s*\)/.exec(command)?.slice(1).find(Boolean);
     if (file && file !== '-') {
