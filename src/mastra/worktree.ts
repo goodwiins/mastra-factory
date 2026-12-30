@@ -93,12 +93,12 @@ function collect(files: Map<string, string>, name: string, path: string, parents
 
 const stamp = (path: string) => createHash('sha256').update(String(lstatSync(path).mode)).update(readFileSync(path)).digest('hex');
 
-async function carry(main: string, copy: string, record: string) {
+async function carry(main: string, copy: string, record: string, owned: boolean) {
   const ignored = (await git(main, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...CARRY)).split('\0').filter(Boolean);
   const sources = new Map<string, string>();
   for (const name of ignored) collect(sources, name, join(main, name));
-  const before = existsSync(record) ? readFileSync(record, 'utf8') : '[]';
-  const previous = new Map<string, string>(JSON.parse(before)), next = new Map<string, string>();
+  const before = existsSync(record) ? readFileSync(record, 'utf8') : undefined;
+  const previous = new Map<string, string>(JSON.parse(before ?? '[]')), next = new Map<string, string>();
   const names = [...new Set([...sources.keys(), ...previous.keys()])].filter(name =>
     name.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git') &&
     CARRY.some(root => name === root || name.startsWith(root + '/')));
@@ -107,7 +107,15 @@ async function carry(main: string, copy: string, record: string) {
     const from = sources.get(name), to = join(copy, name), old = previous.get(name);
     const entry = lstatSync(to, { throwIfNoEntry: false });
     if (entry) {
-      if (!old) continue; // An existing session file, including copies from before these records.
+      if (!old) {
+        // Migrate only on the first resume of our own pre-manifest copy. An
+        // empty manifest also records that this one-time comparison is over.
+        if (owned && before === undefined && from && entry.isFile()) {
+          const current = stamp(from);
+          if (stamp(to) === current) next.set(name, current);
+        }
+        continue;
+      }
       if (entry.isSymbolicLink()) {
         // Replace a link back into the owner's files, but leave the session's own links alone.
         const target = existsSync(to) && realpathSync(to);
@@ -183,14 +191,12 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
         }
       }
     }
-    if (copy === own) {
-      // The first one that uses it, when it does not say.
-      const note = await maker(own);
-      if (!existsSync(note)) writeFileSync(note, factory);
-    }
-    const list = await users(copy);
+    const note = await maker(copy);
+    const owned = existsSync(note) && readFileSync(note, 'utf8') === factory;
+    if (copy === own && !existsSync(note)) writeFileSync(note, factory);
+    const list = join(dirname(note), 'used-by-sessions');
     if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
-    await carry(main, copy, join(dirname(list), 'factory-carried.json'));
+    await carry(main, copy, join(dirname(list), 'factory-carried.json'), owned);
     return copy;
   });
 }

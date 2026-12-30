@@ -52,6 +52,32 @@ try {
   assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
   console.log('PASS ignored Claude settings come along and stay current, .env does not, and drafts stay');
 
+  // Before the first upgrade Factory marked its worktrees, but had no per-file manifest.
+  const oldCard = { id: id(21), branch: 'factory/upgrade' };
+  const legacy = await copyFor(project, oldCard);
+  const record = join(git(legacy, 'rev-parse', '--absolute-git-dir'), 'factory-carried.json');
+  rmSync(record);
+  const file = (folder: string, name: string) => join(folder, '.claude/skills/one', name);
+  writeFileSync(file(legacy, 'edited.md'), 'local edits');
+  writeFileSync(file(main, 'edited.md'), 'project version');
+  writeFileSync(file(legacy, 'mine.md'), 'independent');
+  await copyFor(project, oldCard);
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":3}');
+  rmSync(file(main, 'SKILL.md'));
+  writeFileSync(file(main, 'mine.md'), 'independent');
+  await copyFor(project, oldCard);
+  assert.equal(readFileSync(join(legacy, '.claude/settings.json'), 'utf8'), '{"v":3}');
+  assert(!existsSync(file(legacy, 'SKILL.md')));
+  rmSync(file(main, 'edited.md'));
+  rmSync(file(main, 'mine.md'));
+  await copyFor(project, oldCard);
+  assert.equal(readFileSync(file(legacy, 'edited.md'), 'utf8'), 'local edits');
+  assert.equal(readFileSync(file(legacy, 'mine.md'), 'utf8'), 'independent');
+  writeFileSync(file(main, 'SKILL.md'), 'skill');
+  writeFileSync(join(main, '.claude/settings.json'), '{"v":2}');
+  assert.deepEqual(await sweep(project, async ({ session }) => session !== oldCard.id), [legacy]);
+  console.log('PASS upgrade adopts matching managed files once, preserving different and later coincidentally identical files');
+
   git(one, 'switch', '-qc', 'scratch/other');
   await assert.rejects(copyFor(project, { id: id(1), branch: 'factory/item-1' }), /scratch\/other.*factory\/item-1/);
   assert.equal(on(one), 'scratch/other');
