@@ -386,9 +386,10 @@ class Run {
       if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
-    child.on('close', code => {
-      if (!this.#finished && last) last();
-      if (!this.#finished) this.#tell(reply => reply.fail(`Claude Code stopped (${code}). ${errors.trim()}`));
+    child.on('close', (code, signal) => {
+      // A successful intermediate turn says nothing about a later background crash.
+      if (!this.#finished && code === 0 && last) last();
+      if (!this.#finished) this.#tell(reply => reply.fail(`Claude Code stopped (${signal ?? code}). ${errors.trim()}`));
       if (!this.calls.some(({ late }) => late)) return this.stop();
       // Its last words wait for Mastra's next request, which brings the end of the late question.
       this.#over = true;

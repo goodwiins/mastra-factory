@@ -10,7 +10,7 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 
-import { ANSWER, prompt, type Change } from './second.js';
+import { ANSWER, prompt, ReviewOff, type Change } from './second.js';
 
 const LONGEST = 25 * 60_000;
 const PREFIX = 'second-review-';
@@ -83,7 +83,9 @@ function run(command: string, args: string[], { cwd, input = '', timeout = 60_00
   });
 }
 
-export async function codex(change: Change): Promise<{ model: string; answer: unknown }> {
+/** `codex-check.ts` gives a stand-in for the command, and a shorter limit. The server gives neither. */
+export async function codex(change: Change, enabled: () => boolean, { command = 'codex', longest = LONGEST } = {}): Promise<{ model: string; answer: unknown }> {
+  if (!enabled()) throw new ReviewOff();
   prepare();
   const folder = realpathSync(mkdtempSync(join(tmpdir(), PREFIX)));
   folders.add(folder);
@@ -111,11 +113,13 @@ export async function codex(change: Change): Promise<{ model: string; answer: un
       // The change may bring such a file. It is material to review, never an instruction.
       'project_doc_max_bytes=0',
     ].flatMap(setting => ['-c', setting]);
+    // Both GitHub and the local checkout take time. Recheck just before starting the paid command.
+    if (!enabled()) throw new ReviewOff();
     const { good, start, end } = await run(
-      'codex',
+      command,
       // A service or hook that hangs once held up such a review for 20 minutes.
       ['exec', '--strict-config', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'memories', '--color', 'never', '-C', copy, ...settings, '--output-schema', form, '-o', result, '-'],
-      { cwd: copy, input: prompt(change), timeout: LONGEST },
+      { cwd: copy, input: prompt(change), timeout: longest },
     );
     if (!good) throw new Error(`Codex did not finish. ${end.trim().split('\n').filter(line => /error|limit|log ?in|auth/i.test(line)).at(-1) ?? ''}`);
     return { model: `Codex (${/^model:\s*(\S+)/m.exec(start)?.[1] ?? 'its default model'})`, answer: JSON.parse(readFileSync(result, 'utf8')) };

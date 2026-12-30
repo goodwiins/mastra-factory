@@ -19,7 +19,8 @@ type Reads = Pick<
 type Raw = Record<string, any>;
 type Ref = { sourceId: string; pullRequestId: string; cursor?: string };
 
-const run = promisify(execFile);
+/** Starts a program and waits for it. `gh-check.ts` answers in its place, so that no check reaches GitHub. */
+export const programs = { run: promisify(execFile) };
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/;
 const PAGE = 100;
 
@@ -31,7 +32,7 @@ export async function read(sourceId: string, path: string): Promise<any> {
 async function get(path: string): Promise<any> {
   const home = userInfo().homedir;
   try {
-    const { stdout } = await run('gh', ['api', '--method', 'GET', path], {
+    const { stdout } = await programs.run('gh', ['api', '--method', 'GET', path], {
       env: { HOME: home, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`, GH_PROMPT_DISABLED: '1' },
       timeout: 20_000,
       maxBuffer: 32 * 1024 * 1024,
@@ -44,11 +45,12 @@ async function get(path: string): Promise<any> {
   }
 }
 
-export async function list(sourceId: string, path: string, cursor = '1') {
+export async function list(sourceId: string, path: string, cursor = '1', fetchPage = read) {
   const page = Number(cursor);
   if (!Number.isInteger(page) || page < 1) throw new Error('Unknown page.');
-  const rows: Raw[] = (await read(sourceId, `${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`)) ?? [];
-  return { rows, nextCursor: rows.length === PAGE ? String(page + 1) : null };
+  const result = await fetchPage(sourceId, `${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`);
+  const rows: Raw[] = Array.isArray(result) ? result : [];
+  return { rows, missing: !Array.isArray(result), nextCursor: rows.length === PAGE ? String(page + 1) : null };
 }
 
 export function pull({ sourceId, pullRequestId }: Ref) {
@@ -85,10 +87,18 @@ const comment = (raw: Raw) => ({
   updatedAt: raw.updated_at,
 });
 
-export async function openPullRequest(sourceId: string, branch: string): Promise<OpenPullRequest | undefined> {
+export async function openPullRequest(sourceId: string, branch: string, base: string): Promise<OpenPullRequest | undefined> {
   const [owner] = sourceId.split('/');
-  const { rows } = await list(sourceId, `pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`);
-  return pickOpen(rows, branch);
+  const { rows, nextCursor } = await list(sourceId, `pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(base)}`);
+  return nextCursor ? undefined : pickOpen(rows, branch, base);
+}
+
+/** A missing PR, a merged PR, or a different branch is no evidence for replacing the card's selection. */
+export async function closedForReplacement(sourceId: string, number: number, replacement: OpenPullRequest, get = read) {
+  const old = await get(sourceId, `pulls/${number}`);
+  return old?.number === number && old.state === 'closed' && old.merged === false && old.merged_at === null &&
+    old.head?.repo?.id === replacement.repositoryId && old.base?.repo?.id === replacement.repositoryId &&
+    old.head.ref === replacement.headBranch && old.base.ref === replacement.baseBranch;
 }
 
 let login: Promise<string> | undefined;

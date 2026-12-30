@@ -1,5 +1,5 @@
 /** Checks when an approved pull request is merged. Everything is made up: no network, no GitHub, no real data. */
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -53,11 +53,15 @@ ok('unless the same check ran again', replaced(old, [old, { ...old, id: 2, concl
 
 // The rounds.
 const data = mkdtempSync(join(tmpdir(), 'merge-check-'));
+const reviews = (...numbers: string[]) => ({
+  approved: () => numbers.map(pullRequestId => ({ sourceId: 'made-up/sample', pullRequestId, verdicts: [] })),
+  verdicts: () => [],
+});
 const done: string[] = [];
 let facts: Record<string, MergeFacts | undefined> = { 1: good, 2: good }, waits = true, reads = 0, during = () => {};
 const merger = new Merger({
   data,
-  approved: () => ['1', '2'].map(pullRequestId => ({ sourceId: 'made-up/sample', pullRequestId, verdicts: [] })),
+  reviews: reviews('1', '2'),
   commit: async () => (waits ? commit : undefined),
   facts: async (_source, number) => {
     reads++;
@@ -117,11 +121,84 @@ Date.now = clock;
 facts = { 2: { ...good }, 3: { ...good } };
 let tried = 0;
 const slow = new Merger({
-  data, approved: () => ['2', '3'].map(pullRequestId => ({ sourceId: 'made-up/other', pullRequestId, verdicts: [] })), commit: async () => commit, facts: async (_source, number) => facts[number],
+  data, reviews: reviews('2', '3'), commit: async () => commit, facts: async (_source, number) => facts[number],
   owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any, ready: async () => {}, merge: async () => { tried++; throw new Error('No answer.'); },
 });
 await slow.round();
 ok('no second merge in a round when GitHub does not answer the first', tried === 1, tried);
+
+const attempts: string[] = [];
+const retry = new Merger({
+  data, reviews: reviews('1', '2'), commit: async () => commit, facts: async () => good,
+  owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any, ready: async () => {},
+  merge: async (_, number) => {
+    attempts.push(number);
+    if (number === '1' || attempts.length === 2) throw new Error('No answer.');
+  },
+});
+for (let i = 0; i < 4; i++) await retry.round();
+ok('two failures rotate so the second PR can recover', attempts.join() === '1,2,1,2', attempts);
+
+// A switch applies to work that has not started yet, including a paid second opinion.
+for (const [point, expected] of [
+  ['facts', 'facts'], ['owner', 'facts,owner'], ['opinion', 'facts,owner,opinion'],
+  ['trial', 'facts'], ['final check', 'facts,owner,opinion,final check'],
+]) {
+  const actions: string[] = [];
+  let checked = false;
+  turn(JSON.stringify({ mode: point === 'trial' ? 'try' : 'on' }));
+  const switchAt = (step: string) => {
+    actions.push(step);
+    if (step === point) turn('{"mode":"off"}');
+    if (step === 'facts' && point === 'trial') turn('{"mode":"on"}');
+  };
+  await new Merger({
+    data, reviews: reviews('1', '2'),
+    commit: async () => {
+      if (checked) switchAt('final check');
+      checked = true;
+      return commit;
+    },
+    facts: async () => { switchAt('facts'); return good; },
+    owner: async () => { switchAt('owner'); return 'owner'; },
+    second: async () => { switchAt('opinion'); return { state: 'approved' } as any; },
+    ready: async () => switchAt('ready'), merge: async () => switchAt('merge'),
+  }).round();
+  ok(`changing mode during ${point} stops this round before further work`, actions.join() === expected, actions);
+}
+
+turn('{"mode":"on"}');
+const restarted: string[] = [];
+let switched = false;
+const toggle = new Merger({
+  data, reviews: reviews('6'), commit: async () => commit, facts: async () => good,
+  owner: async () => {
+    if (!switched) {
+      switched = true;
+      for (const mode of ['off', 'on']) {
+        writeFileSync(join(data, 'merge.json.new'), JSON.stringify({ mode }));
+        renameSync(join(data, 'merge.json.new'), join(data, 'merge.json'));
+      }
+    }
+    return 'owner';
+  },
+  second: async () => { restarted.push('review'); return { state: 'approved' } as any; },
+  ready: async () => {}, merge: async () => { restarted.push('merge'); },
+});
+await toggle.round();
+ok('an off and on switch cancels the old round', restarted.length === 0, restarted);
+await toggle.round();
+ok('a new round can use the new setting', restarted.join() === 'review,merge', restarted);
+
+let requests = 0, merges = 0;
+const unavailable = new Merger({
+  data, reviews: reviews('8'), commit: async () => commit, facts: async () => ++requests === 1 ? undefined : good,
+  owner: async () => 'owner', second: async () => ({ state: 'approved' }) as any,
+  ready: async () => {}, merge: async () => { merges++; },
+});
+await unavailable.round();
+await unavailable.round();
+ok('a missing PR is checked next round instead of being cached as closed for an hour', requests === 2 && merges === 1, { requests, merges });
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

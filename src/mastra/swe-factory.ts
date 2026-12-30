@@ -15,15 +15,15 @@ import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/int
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
-import { openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
+import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
 import { Publisher } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
-import { Merger, mergeMode } from './merge.js';
+import { Merger, mergeMode, mergeSetting } from './merge.js';
 import { LocalReviews, ReviewBoardEngine } from './review.js';
 import { copyFor, sweep } from './worktree.js';
-import { report, SecondReviews, type Reader } from './second.js';
+import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
@@ -103,6 +103,10 @@ export class SweFactory implements FactoryIntegration {
 
   diagnostics() {
     return { connected: Boolean(this.#places) && !this.#problem };
+  }
+
+  reviewStatus() {
+    return this.#second.status();
   }
 
   get #control() {
@@ -188,21 +192,28 @@ export class SweFactory implements FactoryIntegration {
 
   /** Codex reads the commit in a throw-away copy of the project's mirror, which has it since the card went to Review. */
   readonly #readWithCodex: Reader = async ({ sourceId, pullRequestId, commitId, earlier }) => {
+    const setting = mergeSetting(this.#data);
+    if (!setting) throw new ReviewOff();
     const project = this.projects().find(({ github }) => github === sourceId);
     if (!project) throw new Error('This server no longer has this project.');
-    return codex({ repository: join(this.#data, 'mirrors', `${project.name}.git`), objects: join(project.path, '.git', 'objects'), commitId, earlier, ...(await changeOf(sourceId, pullRequestId, commitId)) });
+    const change = await changeOf(sourceId, pullRequestId, commitId);
+    return codex({
+      repository: join(this.#data, 'mirrors', `${project.name}.git`),
+      objects: join(project.path, '.git', 'objects'), commitId, earlier, ...change,
+    }, setting.current);
   };
 
   /** Moves cards as Mastra does, and brings a card's pull request along when it goes to Review. */
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
       lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
-      projectOf: async sessionId => (await this.projectsOf(sessionId))[0],
+      projectOf: sessionId => this.reviewProject(sessionId),
       find: openPullRequest,
+      closed: closedForReplacement,
     });
     const merger = new Merger({
       data: this.#data,
-      approved: () => this.#reviews.approved(),
+      reviews: this.#reviews,
       commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
       facts: mergeFacts,
       owner: ownerLogin,
@@ -239,16 +250,14 @@ export class SweFactory implements FactoryIntegration {
         execute: async ({ title, body }, context: any) => {
           const sessionId = context?.requestContext?.get('controller')?.sessionId;
           const call = context?.agent?.toolCallId ?? context?.toolCallId;
-          const session = sessionId && (await this.#control.sessions.getBySessionId(sessionId));
-          if (!session?.projectRepositoryId || !call) throw new Error('This chat has no repository, so nothing can be published.');
-          const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
-          const repository = linked && (await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId }));
-          const project = this.projects().find(({ name }) => name === repository?.externalId);
+          const current = sessionId && (await this.#sessionProject(sessionId));
+          if (!current || !call) throw new Error('This chat has no repository, so nothing can be published.');
+          const { session, project } = current;
           if (!project) throw new Error('This server no longer has this project.');
           return this.#publisher.ask({
             key: `${session.id}:${call}`,
             sessionId: session.id,
-            project: { ...project, base: session.baseBranch ?? project.base },
+            project,
             branch: session.branch,
             title,
             body,
@@ -287,6 +296,25 @@ export class SweFactory implements FactoryIntegration {
     setInterval(() => void this.#sweep(), SWEEP).unref();
   }
 
+  /** Publishing and review must agree on the primary repository and target branch. */
+  async #sessionProject(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.projectRepositoryId) return;
+    const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
+    const repository = linked && await this.#control.repositories.get({ orgId: session.orgId, id: linked.repositoryId });
+    const project = this.projects().find(({ name }) => name === repository?.externalId);
+    return { session, project: project && { ...project, base: session.baseBranch || project.base } };
+  }
+
+  async reviewProject(sessionId: string) {
+    const current = await this.#sessionProject(sessionId);
+    if (!current?.project) return;
+    const { session, project } = current;
+    const pushed = await this.#control.sessionRepositories.listBySession({ sessionId });
+    const recorded = pushed.find(row => row.projectRepositoryId === session.projectRepositoryId && row.branch === session.branch);
+    return { ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId };
+  }
+
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
   async projectsOf(sessionId: string): Promise<Profile[]> {
     const session = await this.#control.sessions.getBySessionId(sessionId);
@@ -316,7 +344,7 @@ export class SweFactory implements FactoryIntegration {
       (await this.projectsOf(sessionId)).map(async (project, index) => {
         // The session's base branch is one of its own project. Another project starts from its own.
         const base = (index ? undefined : session.baseBranch) ?? project.base;
-        const path = await copyFor(project, { id: sessionId, branch: session.branch, base });
+        const path = await copyFor(project, { id: sessionId, branch: session.branch, base }, realpathSync(this.#data));
         return { ...project, base, path, main: project.path };
       }),
     );
@@ -337,7 +365,7 @@ export class SweFactory implements FactoryIntegration {
     };
     for (const project of this.projects()) {
       try {
-        for (const path of await sweep(project, live)) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
+        for (const path of await sweep(project, live, realpathSync(this.#data))) console.info(`[swe-factory] Removed the copy of a deleted session: ${path}`);
       } catch (error) {
         console.warn(`[swe-factory] Could not look for old copies of ${project.name}: ${error instanceof Error ? error.message : error}`);
       }

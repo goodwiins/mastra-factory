@@ -1,0 +1,52 @@
+# Runs every check on a fresh Mac, for each push. Nothing here has a key: the checks use made-up data.
+# The same commands work on your own Mac. See "Checks" in the README.
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch ends the older run.
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MASTRA_TELEMETRY_DISABLED: '1'
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    # A push already runs the checks for a branch of this repository. A pull request adds them for one from a fork.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    # Only macOS has the lock that the agents work in.
+    runs-on: macos-26
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Checks
+            run: npm run checks
+          - name: Lock
+            run: npm run checks -- lock
+          - name: Start and build
+            run: npm run checks -- start
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The lock lets agents read /opt/homebrew, but not the home folder. So Node has to be the one from Homebrew, which
+      # this machine already has.
+      - name: Install the packages
+        run: |
+          echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+          node --version
+          npm install --global --no-fund --no-audit pnpm@10.33.0
+          pnpm install --frozen-lockfile
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}

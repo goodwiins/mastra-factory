@@ -39,7 +39,7 @@ A `git push` in a session goes to `.data/outbox/<session>`, not to GitHub. The s
 
 In every factory, each `-my-mac` session works in its own Git worktree of the project, on the card's branch: `.claude/worktrees/factory-<session>`, or the worktree that already has that branch. This keeps agents out of each other's files, and the gate turns away the changes to your main folder that it can see. It is not a lock: a script that an agent runs can still reach that folder. `.env` files and installed packages are not in a worktree. A new worktree starts from what this Mac last fetched from GitHub, and the agent is told to fetch and move it forward before its first change.
 
-The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
+The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed, or another session that worked in it still exists. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
 ## On this Mac
 
@@ -70,6 +70,8 @@ When a card's builder has opened a pull request, the card goes to **Review**. A 
 With `./merge.sh on`, the server marks an approved pull request ready and squash merges it into the main branch, at most one every two minutes. It does so only for the exact commit that was reviewed, when every check is green, there are no conflicts, nobody asked for changes on GitHub, and the main branch did not change the same files since. A second reviewer, Codex, has to agree on the same commit. These always wait for you: database migrations, anything about CI, deployment, containers, infrastructure or secrets, and the agents' own rules. The label `hold` stops a merge too. `.data/logs/merges.log` says what was merged and why something waits. See `src/mastra/merge.ts`.
 
 The second review runs unless `./merge.sh` says off, also in a trial. When a reviewer here approves, Codex first reads the same commit in a throw-away copy that it cannot change. Problems it finds go to the reviewer, who checks them and sends the real ones back to **Building**. When the reviewer approves all the same, or Codex does not work, the merge waits for you. The changed code goes to OpenAI and counts toward your Codex limits. The answers are in `.data/second-reviews`. See `src/mastra/second.ts` and `src/mastra/codex.ts`.
+
+Changing the setting with `./merge.sh` stops the current round before it starts another review or sends another GitHub action. A trial cannot turn into a real merge mid-round. Commands already sent can finish. Run `./idle.sh` to see any second reviews still working in the background before restarting.
 
 **Questions have a time limit.** When you do not answer an Allow or Deny question within 55 minutes, the action is refused and the question closes. The agent stops and says in the chat what waits for you. Send a message there to go on: you are then asked again.
 
@@ -157,7 +159,7 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 
 ## Traces
 
-A trace is the record of one agent run: its model calls, tools and memory, with their times. `node traces.mjs` lists the newest ones, and `node traces.mjs <start of its name>` shows the steps of one. It reads a copy, so you can use it while the factory works. With the `-my-mac` models the tools that Claude Code uses by itself are not in a trace.
+A trace is the record of one agent run: its model calls, tools and memory, with their times. `node traces.mjs` lists the newest ones, and `node traces.mjs <start of its name>` shows the steps of one. It reads a copy, so you can use it while the factory works. With the `-my-mac` models the tools that Claude Code uses by itself are not in the trace file. The steps of one trace show them all the same, as `claude code: '<tool>'`. A call of one of its subagents shows as `claude code agent: '<tool>'`. They come from Claude Code's own logs in `~/.claude/projects`, which Claude Code removes by its own rules. A chat that works in a worktree that was there before, and not in `factory-<chat>`, has no such lines. Two chats that work on one card share a worktree, and their calls are then not told apart. Whether a call was allowed at once or asked about is not shown.
 
 Traces stay on this Mac, in `observability.duckdb` in the folder that the table above names. Do not open that file while the factory runs. It holds what was said in the chats, as plain text, also a password that somebody typed there. `./backup.sh` leaves it out.
 
@@ -189,12 +191,15 @@ Run these in a copy of this folder before you install a change:
 | Command | What it does |
 | --- | --- |
 | `npm run check` | Checks the types. |
-| `npm run checks` | Builds every `src/*-check.ts` into `checks/`, then runs all that need nothing else. |
+| `npm run checks` | Builds every `src/*-check.ts` into `checks/`, then runs all that need nothing else, a few at a time. |
 | `npm run checks -- risk` | Builds, then runs one by its name. |
+| `npm run checks -- risk,phone` | Builds, then runs these together. |
 | `npm run checks -- list` | Shows the names, and what some of them need. |
 | `npm run checks:build` | Builds only. |
 
-The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it.
+The command prints PASS or FAIL for each check, and ends with an error when one fails. For `claude` it prints READ: that check judges nothing, so read its answers. The checks use made-up data in the temporary folder. `claude`, `full` and `gate all` start your real `claude` and use your plan. `lock` tries to get out of the sandbox, so it runs only when you name it. `start` starts a whole factory of its own, first in watch mode and then from a build. It takes minutes, and it needs a copy of this folder without `.data`.
+
+GitHub runs all of them, also `lock` and `start`, on a fresh Mac for each push. See `.github/workflows/checks.yml`. Only `claude`, `full` and `gate all` are left out, because they need your login. The checks have no key, and a pull request from someone else gets none either.
 
 The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
 
