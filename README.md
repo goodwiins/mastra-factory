@@ -24,6 +24,12 @@ Read Mastra's [documentation](https://factory.mastra.ai/) or [watch the overview
 
 The server listens on this Mac only (127.0.0.1).
 
+### SWE Factory repositories
+
+SWE Factory uses one source control provider, **This Mac**, for `swe-factory`, `swe-factory-app` and `mastra-factory`. Keep `swe-factory` first and enable **Pre-clone** for all three. The GitHub App handles issue intake. Linking the same factory to a second source control provider prevents cards from resolving their repositories.
+
+Keep a separate clone of [goodwiins/mastra-factory](https://github.com/goodwiins/mastra-factory) at `~/development/mastra-factory-source` with `main` as its base. The server runs from its own folder. After a repository is added, the next worker started in an existing Mac session gets its additional worktree on the card's branch. The original primary repository stays the same.
+
 ### Sandboxes
 
 Agent commands run on this Mac under `sandbox-exec`, not in a container or virtual machine. Each session works in its own clone in `.data/sandboxes/<session>`. The lock denies everything by default:

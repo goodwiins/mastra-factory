@@ -19,14 +19,15 @@ import {
 } from '@mastra/factory/boards';
 import { reportedPhaseOutcome, storedOutcomeRecords } from '@mastra/factory/boards/phase-outcomes';
 import { applyPhaseOutcome } from '@mastra/factory/rules/phase-outcome-move';
+import { REPOSITORY_CHOICE_KEY } from '@mastra/factory/session/work-item-repository';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { FactoryIntegration } from '@mastra/factory/integrations/base';
 import type { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/base';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
 type Card = NonNullable<Awaited<ReturnType<WorkItemsStorage['get']>>>;
-type Project = { name: string; github?: string; base: string; branch: string; changeRequestId?: string | null };
-type Match = { name: string; pull: OpenPullRequest };
+type Project = { name: string; choice?: string; github?: string; base: string; branch: string; changeRequestId?: string | null };
+type Match = { name: string; choice?: string; pull: OpenPullRequest };
 type Binding = Awaited<ReturnType<WorkItemsStorage['listActiveRunBindings']>>[number];
 export type OpenPullRequest = {
   repositoryId: number;
@@ -44,8 +45,8 @@ export type OpenPullRequest = {
 export type ReviewOptions = {
   /** Makes the pull request's newest commit available to the reviewer's copy. */
   lend: (project: string, pull: OpenPullRequest) => Promise<void>;
-  /** The project a chat works on. */
-  projectOf: (sessionId: string) => Promise<Project | undefined>;
+  /** Repositories this chat can have published to for this card. */
+  projectsOf: (sessionId: string, card: Card) => Promise<Project[]>;
   /** The open pull request of exactly this branch of this repository. */
   find: (github: string, branch: string, base: string) => Promise<OpenPullRequest | undefined>;
   /** True only if GitHub confirms the previous PR was closed without merging. */
@@ -61,6 +62,12 @@ const RETRY_WORKERS = 3;
 /** Mastra hands at most this much of a review to the builder. */
 const LONGEST = 19_000;
 const pullId = (pull: OpenPullRequest) => `github:${pull.repositoryId}:pull-request:${pull.number}`;
+
+/** A bare PR number carries no repository identity. */
+export function selectedSources(card: Card) {
+  const pointer = card.metadata?.openPullRequestNumber;
+  return typeof pointer === 'number' ? pullRequestSources(card).filter(source => pullRequestSourceNumber(source) === pointer) : [];
+}
 
 /** The open pull request from exactly this branch, out of GitHub's list. One from a fork does not count. */
 export function pickOpen(rows: Record<string, any>[], branch: string, target: string): OpenPullRequest | undefined {
@@ -229,7 +236,8 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const ready = await this.#withPullRequest(request, card, match);
     if (typeof ready !== 'string') return super.requestMove(ready);
     // Mastra itself refuses a card that never had a pull request. Never reuse an old attachment.
-    return pullRequestSources(card).length ? refusal('invalid_transition', ready) : super.requestMove(request);
+    return pullRequestSources(card).length || typeof card.metadata?.openPullRequestNumber === 'number'
+      ? refusal('invalid_transition', ready) : super.requestMove(request);
   }
 
   /** The request, after the card's pull request was attached with its newest commit. Otherwise the reason why not. */
@@ -246,7 +254,7 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
         const current = await this.#cards.get({ orgId: card.orgId, id: card.id });
         if (current?.revision !== card.revision) return 'The card changed while looking for the pull request.';
         await this.#options.lend(name, pull);
-        const revision = await this.#attach(card, pull);
+        const revision = await this.#attach(card, found);
         return {
           ...request,
           // Attaching changes the card's revision. A card that someone else changed meanwhile still counts as changed.
@@ -270,7 +278,7 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
   /** The open pull request from a branch that this card's own chats work on. Another branch or a fork never counts. */
   async #find(card: Card) {
     const pointer = card.metadata?.openPullRequestNumber;
-    const linked = typeof pointer === 'number' ? pullRequestSources(card).filter(source => pullRequestSourceNumber(source) === pointer) : [];
+    const linked = selectedSources(card);
     if (linked.length > 1) return undefined;
     const selected = typeof pointer === 'number' && (!linked[0] || isOpenPullRequestSource(linked[0]));
     const author = card.metadata?.[CHANGE_REQUEST_AUTHOR_METADATA_KEY];
@@ -280,30 +288,35 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
       if (!branch) continue;
       if (!selected && typeof author === 'string' && author && role !== author) continue;
       if (selected && linked[0]?.metadata?.headBranch && linked[0].metadata.headBranch !== branch) continue;
-      const project = await this.#options.projectOf(sessionId);
-      if (!project?.github || !project.base || project.branch !== branch) continue;
-      const key = `${project.github} ${branch} ${project.base} ${project.changeRequestId ?? ''}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const pull = await this.#options.find(project.github, branch, project.base);
-      if (!pull) continue;
-      const recorded = project.changeRequestId;
-      if (selected) {
-        if (linked[0] && sourceExternalId(linked[0]) !== `github:${pull.repositoryId}:pull-request:${pointer}`) continue;
-        // Without webhooks a closed PR stays open on the card. A branch match alone
-        // cannot displace the owner's choice. Check the publisher's record and GitHub.
-        if (pull.number !== pointer && (!linked[0] || recorded !== String(pull.number) ||
-          !(await this.#options.closed(project.github, pointer, pull)))) continue;
-      } else if (recorded && recorded !== String(pull.number)) continue;
-      if (match && pullId(match.pull) !== pullId(pull)) return undefined;
-      match = { name: project.name, pull };
+      for (const project of await this.#options.projectsOf(sessionId, card)) {
+        if (!project.github || !project.base || project.branch !== branch) continue;
+        const key = `${project.github} ${branch} ${project.base} ${project.changeRequestId ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const pull = await this.#options.find(project.github, branch, project.base);
+        if (!pull) continue;
+        const recorded = project.changeRequestId;
+        if ((!selected || !linked[0]) && recorded && recorded !== String(pull.number)) continue;
+        if (selected) {
+          if (linked[0] && sourceExternalId(linked[0]) !== `github:${pull.repositoryId}:pull-request:${pointer}`) continue;
+          // Without webhooks a closed PR stays open on the card. A branch match alone
+          // cannot displace the owner's choice. Check the publisher's record and GitHub.
+          if (pull.number !== pointer && (!linked[0] || recorded !== String(pull.number) ||
+            !(await this.#options.closed(project.github, pointer, pull)))) continue;
+        }
+        if (match && pullId(match.pull) !== pullId(pull)) return undefined;
+        match = { name: project.name, choice: project.choice, pull };
+      }
     }
     return match;
   }
 
   /** Writes what a GitHub App's "pull request opened" and "new commits" events would have written. */
-  async #attach(card: Card, pull: OpenPullRequest) {
+  async #attach(card: Card, { pull, choice }: Match) {
     const facts = {
+      // Same fields Mastra writes on a source-control tool push. The reviewer
+      // starts in this repository and the original builder can still resume.
+      ...(choice ? { repository: choice, [REPOSITORY_CHOICE_KEY]: { slug: choice } } : {}),
       openPullRequestNumber: pull.number,
       pullRequestHeadSha: pull.headSha.toLowerCase(),
       pullRequestHeadAt: Date.parse(pull.updatedAt),
@@ -336,7 +349,8 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const { metadata, revision } = result.item;
     // An already attached source returns the latest card without testing expectedRevision.
     if (!result.attached && revision !== card.revision) throw new Error('The card changed while attaching the pull request.');
-    if (metadata?.openPullRequestNumber === pull.number && metadata.pullRequestHeadSha === facts.pullRequestHeadSha) return revision;
+    if (metadata?.openPullRequestNumber === pull.number && metadata.pullRequestHeadSha === facts.pullRequestHeadSha &&
+        (!choice || metadata.repository === choice)) return revision;
     // It was attached before: record the new commits.
     const updated = await this.#cards.update({
       orgId: card.orgId,

@@ -62,36 +62,56 @@ function objections(reviews?: Raw[]) {
   return [...open.values(), ...(anonymous ? ['someone'] : [])];
 }
 
-export async function mergeFacts(sourceId: string, number: string, get = read): Promise<MergeFacts | undefined> {
-  const [repository, id] = pull({ sourceId, pullRequestId: number });
-  const raw = await get(repository, `pulls/${id}`);
+function details(raw: Raw | null) {
   if (!raw || (raw.state !== 'open' && raw.state !== 'closed')) return undefined;
-  const sha = raw.head.sha as string;
-  const facts: MergeFacts = {
+  if (!positive(raw.base?.repo?.id) || !named(raw.base.ref) || !named(raw.head?.sha) || typeof raw.draft !== 'boolean' ||
+      !Array.isArray(raw.labels) || !raw.labels.every((label: Raw) => named(label?.name))) return undefined;
+  return {
     repositoryId: raw.base.repo.id,
     open: raw.state === 'open',
-    draft: Boolean(raw.draft),
+    draft: raw.draft,
     own: raw.head.repo?.id === raw.base.repo.id && raw.base.ref === raw.base.repo.default_branch,
     author: raw.user?.login ?? null,
     title: raw.title ?? '',
     body: raw.body ?? '',
     labels: raw.labels.map((label: Raw) => label.name),
-    headSha: sha,
+    headSha: raw.head.sha,
     state: raw.mergeable_state ?? 'unknown',
-    checks: [],
-    objections: [],
   };
+}
+
+export async function mergeFacts(sourceId: string, number: string, get = read, confirming = false): Promise<MergeFacts | undefined> {
+  const [repository, id] = pull({ sourceId, pullRequestId: number });
+  const raw = await get(repository, `pulls/${id}`);
+  const initial = details(raw);
+  if (!initial) return undefined;
+  const facts: MergeFacts = { ...initial, checks: [], objections: [] };
   if (!facts.open) return facts;
+  const sha = facts.headSha;
   const base = encodeURIComponent(raw.base.ref);
-  const [files, runs, status, workflows, reviews, between] = await Promise.all([
-    all(repository, `pulls/${id}/files`, 1_000, get),
+  const readCI = () => Promise.all([
     get(repository, `commits/${sha}/check-runs?filter=latest&per_page=100`),
     get(repository, `commits/${sha}/status?per_page=100`),
     get(repository, `actions/runs?head_sha=${sha}&per_page=100`),
-    all(repository, `pulls/${id}/reviews`, 1_000, get),
+  ]);
+  const readReviews = () => all(repository, `pulls/${id}/reviews`, 1_000, get);
+  const [files, between, reviews, ci] = await Promise.all([
+    all(repository, `pulls/${id}/files`, 1_000, get),
     get(repository, `compare/${base}...${sha}`),
+    confirming ? undefined : readReviews(),
+    confirming ? undefined : readCI(),
   ]);
   if (files && files.length === raw.changed_files) facts.files = names(files);
+  if (between?.behind_by === 0) facts.moved = [];
+  else if (between?.merge_base_commit?.sha) {
+    const since = await get(repository, `compare/${between.merge_base_commit.sha}...${base}`);
+    // GitHub names at most 300 files here.
+    if (since?.files && since.files.length < 300) facts.moved = names(since.files);
+  }
+  // On confirmation, finish every paginated read before sampling CI. A rerun
+  // can invalidate green checks without changing anything on the PR itself.
+  facts.objections = objections(confirming ? await readReviews() : reviews);
+  const [runs, status, workflows] = ci ?? await readCI();
   // A count of zero without the corresponding array is still an incomplete response.
   const complete = (page: Raw | null, key: string, valid: (row: Raw) => boolean): Raw[] => {
     const rows = page?.[key];
@@ -101,7 +121,7 @@ export async function mergeFacts(sourceId: string, number: string, get = read): 
   };
   const checks = complete(runs, 'check_runs', check =>
     positive(check.id) && named(check.name) && (check.app == null || positive(check.app.id)));
-  const states = complete(status, 'statuses', check => named(check.context));
+  const states = complete(status, 'statuses', check => positive(check.id) && named(check.context));
   for (const check of checks) {
     if (!replaced(check as Check, checks as Check[])) facts.checks.push({ name: check.name, state: check.status === 'completed' ? judge(check.conclusion) : 'pending' });
   }
@@ -116,12 +136,18 @@ export async function mergeFacts(sourceId: string, number: string, get = read): 
     // A workflow alone cannot replace the requirement for a reported check.
     if (state !== 'green') facts.checks.push({ name: flow.name ?? 'workflow', state });
   }
-  facts.objections = objections(reviews);
-  if (between?.behind_by === 0) facts.moved = [];
-  else if (between?.merge_base_commit?.sha) {
-    const since = await get(repository, `compare/${between.merge_base_commit.sha}...${base}`);
-    // GitHub names at most 300 files here.
-    if (since?.files && since.files.length < 300) facts.moved = names(since.files);
+  facts.ciRevision = [
+    ...checks.map(check => `job:${check.id}`),
+    ...states.map(status => `status:${status.context}:${status.id}`),
+    ...flows.map(flow => `run:${flow.id}:${flow.run_attempt}`),
+  ].sort();
+  if (confirming) {
+    // Never combine evidence from different heads or bases.
+    const last = await get(repository, `pulls/${id}`);
+    const current = details(last);
+    if (!current || current.headSha !== sha || current.repositoryId !== facts.repositoryId ||
+        last.base.ref !== raw.base.ref || last.base.sha !== raw.base.sha || last.changed_files !== raw.changed_files) return undefined;
+    return { ...facts, ...current };
   }
   return facts;
 }

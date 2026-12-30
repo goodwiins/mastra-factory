@@ -32,6 +32,8 @@ export type MergeFacts = {
   /** Every file it changes, with old names too. Nothing when the list is not complete. */
   files?: string[];
   checks: { name: string; state: 'green' | 'pending' | 'failed' }[];
+  /** Stable identities of the reported jobs, statuses and workflow attempts. */
+  ciRevision?: string[];
   /** People who asked for changes on GitHub and have not taken that back. */
   objections?: string[];
   /** The files that changed in the main branch since this branch left it. Nothing when the list is not complete. */
@@ -43,7 +45,7 @@ export type MergeOptions = {
   reviews: Pick<LocalReviews, 'approved' | 'verdicts'>;
   /** The commit that the reviewer approved, when its card waits in Review and nobody works on it. */
   commit: (externalId: string, verdicts: Verdict[]) => Promise<string | undefined>;
-  facts: (sourceId: string, number: string) => Promise<MergeFacts | undefined>;
+  facts: (sourceId: string, number: string, confirming?: boolean) => Promise<MergeFacts | undefined>;
   owner: () => Promise<string>;
   /** What the second reviewer says about this commit. It does not wait for a review that still runs. */
   second: (sourceId: string, number: string, commit: string) => Promise<Second>;
@@ -203,7 +205,8 @@ export class Merger {
             this.#say(name, 'waits: No approval by the reviewer counts now, or someone still works on it.');
             continue;
           }
-          let { act, why } = decide(facts, commitId, await owner());
+          const login = await owner();
+          let { act, why } = decide(facts, commitId, login);
           if (!current()) return;
           // Asked also when the merge waits for the owner anyway: both opinions help with that decision.
           if (facts.headSha.toLowerCase() === commitId.toLowerCase()) {
@@ -215,6 +218,26 @@ export class Merger {
           if (act === 'wait') this.#say(name, `waits: ${why}`);
           if (act === 'owner') this.#say(name, `needs you: ${why}`);
           if (act !== 'ready' && act !== 'merge') continue;
+          // A matching head alone cannot detect a new hold, review or check. Ready
+          // has no head condition at all. Never change actions mid-round.
+          if (mode === 'on') {
+            const latest = await read(sourceId, pullRequestId, true);
+            if (!current()) return;
+            if (!latest?.open || latest.repositoryId !== facts.repositoryId) {
+              this.#say(name, 'waits: Could not confirm the same open pull request on GitHub.');
+              continue;
+            }
+            const fresh = decide(latest, commitId, login);
+            if (fresh.act !== act) {
+              if (fresh.act === 'owner') this.#say(name, `needs you: ${fresh.why}`);
+              else this.#say(name, `waits: ${fresh.act === 'wait' ? fresh.why : 'Draft status changed during this round.'}`);
+              continue;
+            }
+            if (!isDeepStrictEqual(latest.ciRevision, facts.ciRevision)) {
+              this.#say(name, 'waits: The reported checks changed during this round.');
+              continue;
+            }
+          }
           // A run may have started or the card moved during the other reads. Check
           // the verdict file synchronously after the last await, including for drafts.
           if (await commit(externalId, verdicts) !== commitId || !unchanged()) {

@@ -15,6 +15,7 @@ const commit = 'a'.repeat(40);
 const good: MergeFacts = {
   repositoryId: 11, open: true, draft: false, own: true, author: 'owner', title: 'Made-up change', body: 'Fixes X-1', labels: [], headSha: commit,
   state: 'clean', files: ['backend/src/search.py', 'frontend/src/App.tsx'], checks: [{ name: 'Tests', state: 'green' }], objections: [], moved: [],
+  ciRevision: ['job:8', 'run:1:1', 'status:lint:3'],
 };
 const is = (name: string, act: string, more: Partial<MergeFacts>) => {
   const answer = decide({ ...good, ...more }, commit, 'Owner');
@@ -139,10 +140,45 @@ const retry = new Merger({
 for (let i = 0; i < 4; i++) await retry.round();
 ok('two failures rotate so the second PR can recover', attempts.join() === '1,2,1,2', attempts);
 
+// A second opinion can finish after GitHub or the local board has changed.
+const changes: [string, boolean, Partial<MergeFacts> | undefined, string?][] = [
+  ['hold', false, { labels: ['hold'] }],
+  ['objection', false, { objections: ['other'] }],
+  ['incomplete reviews', false, { objections: undefined }],
+  ['new check', false, { checks: [{ name: 'Tests', state: 'pending' }] }],
+  ['a new green workflow attempt', false, { ciRevision: ['job:8', 'run:1:2', 'status:lint:3'] }],
+  ['a new green job on a draft', true, { ciRevision: ['job:9', 'run:1:1', 'status:lint:3'] }],
+  ['a replacement green status', false, { ciRevision: ['job:8', 'run:1:1', 'status:lint:4'] }],
+  ['closed', false, { open: false }],
+  ['missing', false, undefined],
+  ['repository changed', false, { repositoryId: 12 }],
+  ['back to draft', false, { draft: true }],
+  ['no longer draft', true, { draft: false }],
+  ['draft head changed', true, { headSha: 'b'.repeat(40) }],
+  ['unchanged draft', true, {}, 'ready'],
+  ['unchanged PR', false, {}, 'merge'],
+];
+for (const [name, draft, change, expected = ''] of changes) {
+  let remote: MergeFacts | undefined = { ...good, draft }, reads = 0, opinions = 0;
+  const sent: string[] = [];
+  await new Merger({
+    data, reviews: reviews('7'), commit: async () => commit,
+    facts: async () => { reads++; return remote; },
+    owner: async () => 'owner',
+    second: async () => {
+      opinions++;
+      remote = change && { ...good, draft, ...change };
+      return { state: 'approved' } as any;
+    },
+    ready: async () => void sent.push('ready'), merge: async () => void sent.push('merge'),
+  }).round();
+  ok(`fresh decision after review: ${name}`, reads === 2 && opinions === 1 && sent.join() === expected, { reads, opinions, sent });
+}
+
 // A switch applies to work that has not started yet, including a paid second opinion.
 for (const [point, expected] of [
   ['facts', 'facts'], ['owner', 'facts,owner'], ['opinion', 'facts,owner,opinion'],
-  ['trial', 'facts'], ['final check', 'facts,owner,opinion,final check'],
+  ['trial', 'facts'], ['refresh', 'facts,owner,opinion,refresh'], ['final check', 'facts,owner,opinion,refresh,final check'],
 ]) {
   const actions: string[] = [];
   let checked = false;
@@ -159,7 +195,7 @@ for (const [point, expected] of [
       checked = true;
       return commit;
     },
-    facts: async () => { switchAt('facts'); return good; },
+    facts: async () => { switchAt(checked ? 'refresh' : 'facts'); return good; },
     owner: async () => { switchAt('owner'); return 'owner'; },
     second: async () => { switchAt('opinion'); return { state: 'approved' } as any; },
     ready: async () => switchAt('ready'), merge: async () => switchAt('merge'),
@@ -198,7 +234,7 @@ const unavailable = new Merger({
 });
 await unavailable.round();
 await unavailable.round();
-ok('a missing PR is checked next round instead of being cached as closed for an hour', requests === 2 && merges === 1, { requests, merges });
+ok('a missing PR is checked next round instead of being cached as closed for an hour', requests === 3 && merges === 1, { requests, merges });
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

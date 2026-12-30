@@ -30,14 +30,14 @@ const claude = new ClaudeCode({
   data,
   secret: setting('STATE_SECRET'),
   port: Number(process.env.CLAUDE_PORT ?? 4113),
-  projects: session => engine.placesOf(session),
+  projects: (session, use) => engine.placesOf(session, use),
   chats: { close: (...question) => chats.close(...question), status: () => chats.status(), runs: (...chat) => chats.runs(...chat), listen: (...chat) => chats.listen(...chat) },
 });
 const engine: SweFactory = new SweFactory({
   data,
   factories: [
     { name: 'NOUS', projects: ['nous'], linear: 'NOUS' },
-    { name: 'SWE Factory', projects: ['swe-factory', 'swe-factory-app'], linear: 'SWE Factory' },
+    { name: 'SWE Factory', projects: ['swe-factory', 'swe-factory-app', 'mastra-factory'], linear: 'SWE Factory' },
   ],
   folders: [
     {
@@ -57,6 +57,13 @@ const engine: SweFactory = new SweFactory({
       path: '~/development/swe-factory-app',
       base: 'main',
       github: 'goodwiins/swe-factory-app',
+    },
+    // Keep session worktrees outside the running server and its private data folder.
+    {
+      name: 'mastra-factory',
+      path: '~/development/mastra-factory-source',
+      base: 'main',
+      github: 'goodwiins/mastra-factory',
     },
   ],
   linear: async owner =>

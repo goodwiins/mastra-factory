@@ -17,16 +17,18 @@ const fullPage = Array(100).fill({ user: { login: 'someone' }, state: 'COMMENTED
 type Scenario = {
   pages?: unknown[]; flows?: object[]; draft?: boolean; jobs?: object[]; statuses?: object[];
   missing?: 'checks' | 'statuses' | 'workflows'; files?: object[]; moved?: object[];
+  duringRead?: object;
 };
 
 async function check(label: string, expected: string, scenario: Scenario) {
   const { pages = [[]], flows = [success], draft = false, missing, jobs = [success], statuses = [], files = [{ filename: 'src/app.ts' }], moved } = scenario;
   const page = (key: string, values: object[]) => ({ total_count: values.length, [key]: values });
+  let readFiles = false;
   const facts = await mergeFacts('made-up/sample', '7', async (_, path) => {
     const { pathname, searchParams } = new URL(path, 'https://example.invalid/');
     switch (pathname) {
-      case '/pulls/7': return { ...request, changed_files: files.length, draft };
-      case '/pulls/7/files': return files;
+      case '/pulls/7': return { ...request, changed_files: files.length, draft, ...(readFiles && scenario.duringRead) };
+      case '/pulls/7/files': readFiles = true; return files;
       case '/pulls/7/reviews': return pages[Number(searchParams.get('page')) - 1];
       case `/commits/${sha}/check-runs`: return missing === 'checks' ? { total_count: 0 } : page('check_runs', jobs);
       case `/commits/${sha}/status`: return missing === 'statuses' ? { total_count: 0 } : page('statuses', statuses);
@@ -35,7 +37,12 @@ async function check(label: string, expected: string, scenario: Scenario) {
       case `/compare/${'b'.repeat(40)}...main`: return { files: moved };
       default: throw new Error(`Unexpected read: ${path}`);
     }
-  });
+  }, !!scenario.duringRead);
+  if (expected === 'incomplete') {
+    assert.equal(facts, undefined, label);
+    console.log('PASS', label);
+    return;
+  }
   assert.ok(facts);
   const answer = decide(facts, sha, 'owner');
   if (answer.act !== expected) {
@@ -47,6 +54,36 @@ async function check(label: string, expected: string, scenario: Scenario) {
 }
 
 await check('empty review list', 'merge', {});
+await check('confirm an unchanged draft after reading the files', 'ready', { draft: true, duringRead: {} });
+await check('a hold while reading the files still counts', 'owner', { duringRead: { labels: [{ name: 'hold' }] } });
+await check('a changed draft head invalidates earlier checks', 'incomplete', { draft: true, duringRead: { head: { repo, sha: 'c'.repeat(40) } } });
+await check('a change to main invalidates earlier comparisons', 'incomplete', { duringRead: { base: { ...request.base, sha: 'd'.repeat(40) } } });
+await check('missing draft state cannot authorize a merge', 'incomplete', { duringRead: { draft: undefined } });
+
+// A rerun does not change the PR's head, base, draft flag or file count.
+for (const draft of [true, false]) for (const restart of ['files', 'reviews']) {
+  let restarted = false;
+  const facts = await mergeFacts('made-up/sample', '7', async (_, path) => {
+    const { pathname, searchParams } = new URL(path, 'https://example.invalid/');
+    const second = searchParams.get('page') === '2';
+    if (pathname === `/pulls/7/${restart}` && second) restarted = true;
+    const run = restarted ? { ...success, run_attempt: 2, status: 'in_progress', conclusion: null } : success;
+    switch (pathname) {
+      case '/pulls/7': return { ...request, changed_files: 101, draft };
+      case '/pulls/7/files': return Array.from({ length: second ? 1 : 100 }, (_, i) => ({ filename: `src/${second}-${i}.ts` }));
+      case '/pulls/7/reviews': return second ? [] : fullPage;
+      case `/commits/${sha}/check-runs`: return { total_count: 1, check_runs: [success] };
+      case `/commits/${sha}/status`: return { total_count: 0, statuses: [] };
+      case '/actions/runs': return { total_count: 1, workflow_runs: [run] };
+      case `/compare/main...${sha}`: return { behind_by: 0 };
+      default: throw new Error(`Unexpected read: ${path}`);
+    }
+  }, true);
+  assert(restarted && facts);
+  assert.equal(decide(facts, sha, 'owner').act, 'wait', `CI restarted on page two of ${restart} (draft=${draft})`);
+}
+console.log('PASS a rerun during file or review pagination stops both ready and merge');
+
 await check('first review page missing', 'wait', { pages: [null] });
 await check('last review page missing on a draft', 'wait', { pages: [fullPage, null], draft: true });
 await check('invalid page shape', 'wait', { pages: [{}] });
@@ -67,7 +104,7 @@ await check('anonymous reviews do not cancel each other', 'owner', { pages: [[{ 
 await check('reused login does not transfer a review', 'owner', { pages: [[{ ...objection, user: { id: 1, login: 'name' } }, { user: { id: 2, login: 'name' }, state: 'APPROVED' }]] });
 await check('a renamed reviewer keeps the same ID', 'merge', { pages: [[{ ...objection, user: { id: 1, login: 'before' } }, { user: { id: 1, login: 'after' }, state: 'APPROVED' }]] });
 await check('a login-only reviewer can approve after case changes', 'merge', { pages: [[objection, { user: { login: 'Reader' }, state: 'APPROVED' }]] });
-const passed = { context: 'build', state: 'success' };
+const passed = { id: 3, context: 'build', state: 'success' };
 for (const missing of ['checks', 'statuses', 'workflows'] as const) {
   await check(`an absent ${missing} list is incomplete even at count zero`, 'wait', { missing, statuses: [passed] });
 }
@@ -83,8 +120,9 @@ await check('malformed reviewer IDs cannot fall back to a shared login', 'wait',
   { ...objection, user: { id: '1', login: 'reader' } }, { user: { id: '2', login: 'reader' }, state: 'APPROVED' },
 ]] });
 await check('a missing attempt cannot be overruled by a success', 'wait', { flows: [{ ...failed, run_attempt: null }, success] });
-await check('a status must identify its context', 'wait', { jobs: [], statuses: [{ state: 'success' }] });
-await check('a status with a context can be the only job', 'merge', { jobs: [], statuses: [passed] });
+await check('a status must identify its context', 'wait', { jobs: [], statuses: [{ id: 3, state: 'success' }] });
+await check('a status must identify its attempt', 'wait', { jobs: [], statuses: [{ context: 'lint', state: 'success' }] });
+await check('a status with a context and ID can be the only job', 'merge', { jobs: [], statuses: [passed] });
 const cancelled = { ...success, id: 41, conclusion: 'cancelled' };
 await check('unnamed jobs cannot count as a rerun', 'wait', { jobs: [{ ...cancelled, name: undefined }, { ...success, name: undefined }] });
 await check('a nonnumeric job ID cannot count as a rerun', 'wait', { jobs: [{ ...cancelled, id: '41' }, success] });
