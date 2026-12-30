@@ -2079,10 +2079,11 @@ export function shell(text: string, where: Where): string | undefined {
           else if (runner && !ONLY_TEXT.test(before)) reasons.push(programChanges(runner, program, words, at));
         }
         if (!readsInput) continue;
-        const from = sources(commands, order.get(words)!, at), all = from.map(one => prints(one, at)), read = files.filter((_, index) => files[index - 1] === '<');
+        // The parent shell opens these files, before `env -C a` and its kind go to another folder.
+        const from = sources(commands, order.get(words)!, here), all = from.map(one => prints(one, here)), read = files.filter((_, index) => files[index - 1] === '<').map(one => (/[$`]/.test(one) ? one : place(one, here)));
         // One that goes on through a pipe, or that stands in a group in front of it, and not into a file.
         const piped = from.flatMap(attached).filter(one => ONLY_TEXT.test(one.before) && !/>|\btee\b/.test(one.before) && !/^[^|]*>/.test(one.after));
-        reasons.push(...givenTo(self, [...all.flatMap(one => one.texts), ...piped.map(one => one.program), ...read.filter(one => !existsSync(place(one, at)))], [...all.flatMap(one => one.files), ...read], at));
+        reasons.push(...givenTo(self, [...all.flatMap(one => one.texts), ...piped.map(one => one.program), ...read.filter(one => !existsSync(place(one, here)))], [...all.flatMap(one => one.files).map(one => (/[$`]/.test(one) ? one : place(one, here))), ...read], at));
       }
     }
   } catch {
