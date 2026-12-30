@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { mirror } from './mastra/locked-sandbox.js';
 import * as copies from './mastra/worktree.js';
 
 const FIRST = 'first factory', SECOND = 'second factory';
@@ -50,6 +51,14 @@ try {
   assert.equal(readFileSync(join(one, '.claude/settings.json'), 'utf8'), '{"v":2}');
   assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
   console.log('PASS ignored Claude settings come along and stay current, .env does not, and drafts stay');
+
+  git(one, 'switch', '-qc', 'scratch/other');
+  await assert.rejects(copyFor(project, { id: id(1), branch: 'factory/item-1' }), /scratch\/other.*factory\/item-1/);
+  assert.equal(on(one), 'scratch/other');
+  assert.equal(readFileSync(join(one, 'draft.txt'), 'utf8'), 'mine');
+  git(one, 'switch', '-q', 'factory/item-1');
+  assert.equal(await copyFor(project, { id: id(1), branch: 'factory/item-1' }), one);
+  console.log('PASS a session that switched branches stops before touching its draft, then resumes on the card branch');
 
   // NOUS links some skills to a folder that Git ignores too. Every message brings them along again.
   mkdirSync(join(main, '.agents/two'), { recursive: true });
@@ -144,6 +153,8 @@ try {
   const card = { id: id(15), branch: 'factory/item-15' }, reviewed = await copyFor(project, card);
   assert.equal(await copyFor(project, { ...card, id: id(16) }), reviewed);
   git(reviewed, 'checkout', '-q', '--detach');
+  assert.equal(await copyFor(project, card), reviewed);
+  assert.equal(on(reviewed), '');
   const without = (...deleted: number[]) => async ({ session }: { session: string }) => !deleted.map(id).includes(session);
   assert.deepEqual(await sweep(project, without(15)), []);
   assert(existsSync(reviewed));
@@ -176,6 +187,32 @@ try {
   assert.deepEqual(readdirSync(join(newer, 'shared')), ['own.md']);
   assert.equal(git(newer, 'status', '--porcelain'), '');
   console.log('PASS nothing is copied through a link that the branch has');
+
+  // Only the factory mirror, not the owner's origin, has received the latest download.
+  const data = join(temp, 'factory data'), remote = join(temp, 'upstream');
+  mkdirSync(data);
+  git(temp, 'clone', '-q', '--branch', 'main', main, remote);
+  const initial = git(main, 'rev-parse', 'origin/main');
+  writeFileSync(join(remote, 'a.txt'), 'downloaded\n');
+  git(remote, 'commit', '-qam', 'new main');
+  const head = git(remote, 'rev-parse', 'HEAD');
+  const cached = await mirror(data, project);
+  git(cached, 'fetch', '-q', remote, '+refs/heads/main:refs/fresh/main');
+  await mirror(data, project, true);
+  assert.equal(git(cached, 'rev-parse', 'main'), head);
+  const fetchHead = join(main, '.git', 'FETCH_HEAD');
+  writeFileSync(fetchHead, 'keep this\n');
+  writeFileSync(join(main, 'a.txt'), 'owner draft\n');
+  const fresh = await copyFor(project, { id: id(17), branch: 'factory/item-17' }, data);
+  assert.equal(git(fresh, 'rev-parse', 'HEAD'), head);
+  assert.equal(readFileSync(join(fresh, 'a.txt'), 'utf8'), 'downloaded\n');
+  assert.equal(git(main, 'rev-parse', 'origin/main'), initial);
+  assert.equal(git(main, 'rev-parse', 'HEAD'), initial);
+  assert.equal(readFileSync(fetchHead, 'utf8'), 'keep this\n');
+  assert.equal(readFileSync(join(main, 'a.txt'), 'utf8'), 'owner draft\n');
+  const continued = await copyFor(project, { id: id(18), branch: 'factory/item-7' }, data);
+  assert.equal(git(continued, 'rev-parse', 'HEAD'), git(two, 'rev-parse', 'HEAD'));
+  console.log('PASS new copies use the downloaded main without moving origin, the owner draft, FETCH_HEAD or an existing branch');
 
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');

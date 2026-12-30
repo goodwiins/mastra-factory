@@ -11,6 +11,8 @@ import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 
+import { mirror } from './locked-sandbox.js';
+
 const run = promisify(execFile);
 const SESSION = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 /** What Claude Code reads from a project. Projects may keep these out of Git, and then a new worktree lacks them. */
@@ -28,6 +30,9 @@ const start = (folder: string, ...args: string[]) =>
   });
 const git = async (folder: string, ...args: string[]) => (await start(folder, ...args)).stdout;
 const works = (folder: string, ...args: string[]) => git(folder, ...args).then(() => true, () => false);
+const tip = (folder: string, ref: string) => git(folder, 'rev-parse', '--verify', '-q', `${ref}^{commit}`).then(
+  value => value.trim(), error => { if (error.code === 1) return undefined; throw error; },
+);
 
 /**
  * Where a copy says which factory made it: in Git's own folder for that copy, so it is in no commit and goes with
@@ -88,6 +93,28 @@ async function carry(main: string, copy: string) {
   }
 }
 
+/** Reuse the sandbox's choice of the newer download or origin. Import only
+ * missing objects from that local mirror, leaving the owner's refs and FETCH_HEAD alone. */
+async function startPoint(project: Source, factory: string, branch: string, base: string) {
+  const main = project.path;
+  if (existsSync(join(factory, 'mirrors', `${project.name}.git`, 'HEAD'))) {
+    const folder = await mirror(factory, project, true);
+    for (const name of [branch, base]) {
+      const commit = await tip(folder, `refs/heads/${name}`);
+      if (!commit) continue;
+      if (!(await works(main, 'cat-file', '-e', `${commit}^{commit}`))) {
+        await git(main, 'fetch', '-q', '--no-tags', '--no-prune', '--no-auto-gc', '--no-write-fetch-head', '--no-recurse-submodules', '--', folder, commit);
+      }
+      return commit;
+    }
+  }
+  for (const ref of [`refs/remotes/origin/${branch}`, `refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+    const commit = await tip(main, ref);
+    if (commit) return commit;
+  }
+  throw new Error(`${project.name} has no branch ${base}.`);
+}
+
 /** The folder where this session works on this project. Made when it is not there yet. `factory` is this factory's data folder. */
 export function copyFor(project: Source, session: { id: string; branch: string; base?: string }, factory: string): Promise<string> {
   const main = realpathSync(project.path);
@@ -97,9 +124,14 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
     if (!(await works(main, 'check-ref-format', '--branch', branch))) throw new Error('Unexpected branch name.');
     const own = join(main, '.claude', 'worktrees', `factory-${id}`);
     const all = await entries(main);
-    const known = all.some(({ path }) => path === own);
+    const known = all.find(({ path }) => path === own);
     let copy = own;
-    if (!known || !existsSync(own)) {
+    if (known && existsSync(own)) {
+      // A review can deliberately be detached. A different named branch is never this card's.
+      if (known.branch && known.branch !== branch) {
+        throw new Error(`${own} is on ${known.branch}. Save your changes and switch it back to ${branch}, then send the message again.`);
+      }
+    } else {
       if (!known && existsSync(own)) throw new Error(`${own} is there, but it is not a worktree of ${project.name}.`);
       const holder = all.find(entry => entry.branch === branch && entry.path !== own);
       if (holder?.path === all[0].path) {
@@ -109,13 +141,9 @@ export function copyFor(project: Source, session: { id: string; branch: string; 
       else {
         // `-f` only takes over an entry whose folder is gone.
         const again = known || holder ? ['-f'] : [];
-        const has = (ref: string) => works(main, 'rev-parse', '--verify', '-q', `${ref}^{commit}`);
-        if (await has(`refs/heads/${branch}`)) await git(main, 'worktree', 'add', '-q', ...again, own, branch);
+        if (await tip(main, `refs/heads/${branch}`)) await git(main, 'worktree', 'add', '-q', ...again, own, branch);
         else {
-          const base = session.base ?? project.base;
-          let from: string | undefined;
-          for (const ref of [`refs/remotes/origin/${branch}`, `refs/remotes/origin/${base}`, `refs/heads/${base}`]) if (!from && (await has(ref))) from = ref;
-          if (!from) throw new Error(`${project.name} has no branch ${base}.`);
+          const from = await startPoint(project, factory, branch, session.base ?? project.base);
           await git(main, 'worktree', 'add', '-q', '--no-track', ...again, '-b', branch, own, from);
         }
       }
