@@ -32,6 +32,18 @@ function askGate(id: string) {
   return gate.status === 0 ? 'allowed' : 'blocked';
 }
 
+async function listCards() {
+  const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8'));
+  const { url, headers } = config.mcpServers.mastra;
+  await Promise.all([1, 2].map(async id => {
+    const reply = await fetch(url, { method: 'POST', headers,
+      body: JSON.stringify({ id, method: 'tools/call', params: { name: 'list_cards', arguments: { id } } }),
+    });
+    assert(reply.ok);
+    await reply.text();
+  }));
+}
+
 async function worker() {
   const data = dirname(process.argv[1]);
   const at = process.argv.indexOf('--resume');
@@ -63,8 +75,18 @@ async function worker() {
       break;
     }
     emit({ type: 'user', uuid: message.uuid, isReplay: true });
+    if (input === 'two calls') await listCards();
+    if (input === 'partial' || input === 'quiet') {
+      emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ description: 'waiting' }] });
+      speak('Working');
+      emit({ type: 'result', is_error: false, usage: {} });
+      emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+      if (input === 'partial') speak('Partial...');
+      break;
+    }
     speak(input === 'push' ? askGate(id) : answer);
     emit(input === 'unknown outcome' ? { type: 'result' } : { type: 'result', is_error: false, usage: {} });
+    if (input === 'crash after result') process.exitCode = 17;
     break;
   }
   process.stdin.destroy();
@@ -138,7 +160,12 @@ async function check() {
     const { calls, words } = await send(thread, sent, true);
     assert.equal(calls.length, 1, 'the gate must still ask on a resumed session');
     assert.equal(calls[0].function.name, 'ask_user');
-    return [...sent, { role: 'assistant', content: words, tool_calls: calls },
+    // Mastra returns null for empty content and reorders JSON keys, including nested options.
+    const { question, options } = JSON.parse(calls[0].function.arguments);
+    calls[0].function.arguments = JSON.stringify({
+      options: options.map(({ description, label }: { description: string; label: string }) => ({ description, label })), question,
+    });
+    return [...sent, { role: 'assistant', content: words || null, tool_calls: calls },
       { role: 'tool', tool_call_id: calls[0].id, content: 'User answered: ' + choice }];
   }
   try {
@@ -275,6 +302,40 @@ async function check() {
     assert.equal((await send(interrupted, follow)).words, answer);
     assert.equal(latest().resume, undefined, 'a mid-turn restart cannot reuse the prior checkpoint');
     console.log('PASS killing the bridge during approval loses the pending action and retires the old checkpoint');
+
+    const problems: string[] = [];
+    const queued = await send(interrupted, [...pending, user('new direction'), user('and a follow-up')]);
+    assert.equal(queued.words, answer);
+    assert.match(latest().input, /new direction[\s\S]*and a follow-up/);
+    if (latest().input.includes('User answered: Allow once')) problems.push('orphaned approval forwarded with queued messages');
+
+    for (const input of ['crash after result', 'partial', 'quiet']) {
+      const thread = randomUUID();
+      const reply = await send(thread, [user(input)], true);
+      const id = latest().id;
+      if (input === 'partial' && !reply.error) problems.push('earlier result certified partial output');
+      if (input === 'quiet') assert.equal(reply.words, 'Working');
+      await send(thread, [user(input), { role: 'assistant', content: reply.words }, user('next')]);
+      if (latest().resume !== (input === 'quiet' ? id : undefined)) problems.push('wrong checkpoint after ' + input);
+    }
+
+    for (const change of ['complete', 'one result', 'edited prefix', 'edited call']) {
+      const thread = randomUUID();
+      const { calls } = await send(thread, [user('two calls')]);
+      assert.equal(calls.length, 2);
+      const id = latest().id;
+      if (change === 'edited call') calls[0].function.arguments = '{"id":42}';
+      const batch = [
+        user(change === 'edited prefix' ? 'changed' : 'two calls'),
+        { role: 'assistant', content: '', tool_calls: calls },
+        ...calls.slice(0, change === 'one result' ? 1 : 2).map(call => ({ role: 'tool', tool_call_id: call.id, content: 'a card' })),
+      ];
+      assert.equal((await send(thread, batch, true)).words, answer, 'live tool routing stays intact');
+      await send(thread, [...batch, history[1], user('continue')]);
+      if (latest().resume !== (change === 'complete' ? id : undefined)) problems.push('wrong checkpoint for batch with ' + change);
+    }
+    assert.deepEqual(problems, []);
+    console.log('PASS queued words survive a lost approval and only clean, complete, unedited turns resume');
 
     const other = await send(randomUUID(), [user('question'), { role: 'tool', tool_call_id: 'call_from_another_provider', content: 'ordinary result' }]);
     assert.equal(other.words, answer, 'only tool IDs issued by this bridge belong to its dead workers');

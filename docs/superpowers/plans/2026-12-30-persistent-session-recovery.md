@@ -70,5 +70,14 @@ assert.equal(orphan.status, 502)
 
 ## Final verification
 
-- [ ] Run `npm run check`, `npm run checks` and `git diff --check 97c8db2`. Expect type checking, all default checks and whitespace checks to pass.
-- [ ] Review the complete branch against the contract. Verify any fixes with a reproducer and rerun the affected checks.
+- [x] Run `npm run check`, `npm run checks` and `git diff --check 97c8db2`. Expect type checking, all default checks and whitespace checks to pass.
+- [x] Review the complete branch against the contract. Verify any fixes with a reproducer and rerun the affected checks.
+
+## Review results
+
+- [x] A queued message survives an interrupted tool exchange. The fresh worker receives no stale approval.
+- [x] A successful result followed by an abnormal exit produces no checkpoint. A worker that lingers for over a second can still deliver the answer.
+- [x] New background output invalidates the previous result. A quiet exit can complete the earlier answer.
+- [x] An edited history or incomplete batch keeps its live routing and cannot become a checkpoint. Reordering fields within a JSON argument object preserves the match.
+
+Verified with all 27 default checks. An isolated Mastra controller also continued after a denied approval. The installed Claude CLI, using a temporary profile and a loopback model, recovered across restarts and replaced a missing transcript in one attempt.

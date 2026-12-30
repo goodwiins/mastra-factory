@@ -32,7 +32,7 @@ import type { FactoryStorage } from '@mastra/core/storage';
 import type { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 
 import type { ChatLine } from './chats.js';
-import { ClaudeRecovery } from './claude-recovery.js';
+import { ClaudeRecovery, continues } from './claude-recovery.js';
 import { CopyBusy, CopyUse } from './copy-use.js';
 import { outgoing, type Options as Sending, type Outgoing } from './outgoing.js';
 import { autoRisk, blockedReason, question, risk } from './risk.js';
@@ -90,6 +90,8 @@ const WAIT = 60 * 60_000;
 // Independent HTTP requests in the same tool burst can arrive a few milliseconds apart.
 const SINGLE_MS = 20;
 const EXTRA_BATCH_MS = 12;
+/** An ambient task can outlive a final result. Never hold up the answer for a checkpoint beyond this. */
+const EXIT_GRACE_MS = 1_000;
 /** The gate script gives up before Claude Code's own limit for it, because that limit lets the call run. */
 const GATE_WAIT = 55 * 60_000;
 /** The longest wait for Mastra's next request when one ended to bring a message. Mastra may first shorten a long chat. */
@@ -170,6 +172,7 @@ export function prompt(messages: Message[]) {
 class Reply {
   #id = `chatcmpl-${randomUUID()}`;
   content = '';
+  sent?: Message;
   done = false;
 
   constructor(
@@ -206,14 +209,14 @@ class Reply {
       type: 'function',
       function: { name, arguments: JSON.stringify(args ?? {}) },
     }));
+    this.sent = { role: 'assistant', content: this.content, ...(calls.length ? { tool_calls } : {}) };
     if (this.stream) {
       if (calls.length) this.#chunk({ tool_calls });
       this.#chunk({}, reason, usage);
       this.res.end('data: [DONE]\n\n');
       return;
     }
-    const message = { role: 'assistant', content: this.content, ...(calls.length ? { tool_calls } : {}) };
-    const choices = [{ index: 0, message, finish_reason: reason }];
+    const choices = [{ index: 0, message: this.sent, finish_reason: reason }];
     send(this.res, 200, { id: this.#id, object: 'chat.completion', created: 0, model: this.model, choices, usage });
   }
 
@@ -329,6 +332,7 @@ class Run {
   /** A gate or MCP call can reach us before any work shows up on stdout. */
   toolStarted() {
     this.#retry = undefined;
+    this.#completed = undefined;
   }
 
   /** With `open`, `claude` must have been started to read messages as JSON lines. */
@@ -347,6 +351,8 @@ class Run {
     if (open) this.say(input);
     else child.stdin!.end(input);
     this.#retry = retry;
+    let cleanExit = false;
+    let finishOnClose: (() => void) | undefined;
     // Agents and commands that Claude Code started and does not wait for. It takes another turn when one of them ends.
     let background: string[] = [];
     // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
@@ -378,7 +384,11 @@ class Run {
       if (background.length) worked = true;
       // Claude Code takes messages while such work goes on. After it, `claude` has to end by itself, and does when it can get no more.
       else if (this.#idle && !this.next) this.#close();
-      if (event.type === 'stream_event' && !nested) this.#busy();
+      if (!nested && (event.type === 'stream_event' || event.type === 'assistant')) {
+        // A previous result cannot vouch for a new, partially emitted answer.
+        this.#completed = undefined;
+        this.#busy();
+      }
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -414,12 +424,23 @@ class Run {
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
         const wrote = usage.output_tokens || 0;
-        this.#tell(reply => {
+        const finish = () => this.#tell(reply => {
           if (event.is_error) return reply.fail(`Claude Code: ${event.result ?? event.subtype}`);
-          if (event.is_error === false && this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
+          if (cleanExit && event.is_error === false && this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
             this.ended?.(this.conversation, reply.messages, reply.content);
           reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote });
         });
+        // Commit before acknowledging a completed turn, but only once the worker has closed
+        // cleanly. Streamed text has already gone out. A slow exit forfeits the checkpoint.
+        if (!this.#child || event.is_error !== false || !this.ended || !this.conversation || this.#reply?.done) return finish();
+        const grace = setTimeout(() => {
+          finishOnClose = undefined;
+          finish();
+        }, EXIT_GRACE_MS);
+        finishOnClose = () => {
+          clearTimeout(grace);
+          finish();
+        };
       };
       // An earlier answer may arrive while a later message is still queued. Its
       // result cannot finish that message, even after Claude acknowledges it.
@@ -452,6 +473,8 @@ class Run {
       }
       // Stop removes the run immediately but the worker can still write until close.
       this.#releaseCopies();
+      cleanExit = code === 0;
+      finishOnClose?.();
       // A successful intermediate turn says nothing about a later background crash.
       if (!this.#finished && code === 0) this.#completed?.();
       if (!this.#finished) this.#tell(reply => reply.fail(code === 0
@@ -537,6 +560,8 @@ class Run {
   /** Mastra opened a request: the first one, or one with tool results. */
   attach(reply: Reply) {
     clearTimeout(this.#timer);
+    const prior = this.#reply;
+    if (prior && this.ended && (!prior.sent || !continues(prior.messages, prior.sent, reply.messages))) this.ended = undefined;
     this.#reply = reply;
     this.next = false;
     reply.res.on('close', () => {
@@ -777,10 +802,17 @@ export class ClaudeCode {
     // Only starting a process needs the project's folders. A running process keeps its original scope.
     // Requests without tools are Mastra's own, such as naming a chat. They stay locked.
     const full = model.endsWith(FULL) && !!request.tools?.length;
-    const last = messages.at(-1);
-    // A tool reply belongs to its waiting worker. After a restart it cannot authorize a new run.
-    if (full && !waiting && last?.role === 'tool' && BRIDGE_CALL.test(last.tool_call_id ?? ''))
-      return new Reply(res, model, stream).fail('The Claude Code run that requested this tool result has ended. Send a new message to continue.');
+    // A new worker cannot accept the previous one's pending tool answers. If Mastra also
+    // queued owner messages, keep those and neutralize only the unfinished exchange.
+    if (full && results.size) {
+      const last = messages.map(message => message.role).lastIndexOf('assistant');
+      const orphan = (message: Message, i: number) => i > last && message.role === 'tool' && BRIDGE_CALL.test(message.tool_call_id ?? '');
+      if (messages.some(orphan)) {
+        if (!since.length) return new Reply(res, model, stream).fail('The Claude Code run that requested this tool result has ended. Send a new message to continue.');
+        const content = 'The previous run ended. This result is unavailable and grants no permission. Check the current state before acting.';
+        request = { ...request, messages: messages.map((message, i) => orphan(message, i) ? { ...message, content } : message) };
+      }
+    }
     const session = sessionOf(thread);
     const copies = full && session ? new CopyUse(session) : undefined;
     let started: Run | undefined;

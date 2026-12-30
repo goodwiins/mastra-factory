@@ -36,6 +36,39 @@ function content({ content }: Message) {
   return Array.isArray(content) && content.length === 1 && content[0].type === 'text' ? content[0].text : content;
 }
 
+const turn = (message: Message) => message.role !== 'system' && message.role !== 'developer';
+
+/** Mastra serializes tool argument objects again, sometimes in a different key order. */
+function argumentsKey(raw: string) {
+  try {
+    return JSON.stringify(JSON.parse(raw), (_, value) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    });
+  } catch {
+    return raw;
+  }
+}
+
+function turnKey(message: Message) {
+  const calls = message.tool_calls?.map(call => [call.id, call.function.name, argumentsKey(call.function.arguments)]);
+  return JSON.stringify([message.role, content(message) ?? '', message.tool_call_id, calls ?? []]);
+}
+
+/** Live routing can tolerate a shortened history or a missing tool result. A checkpoint cannot
+ * certify a conversation the worker never saw. Require the exact prefix and one result per call. */
+export function continues(history: Message[], sent: Message, messages: Message[]) {
+  const before = [...history.filter(turn), sent];
+  const next = messages.filter(turn);
+  if (next.length < before.length || before.some((message, i) => turnKey(message) !== turnKey(next[i]))) return false;
+  const pending = new Set(sent.tool_calls?.map(call => call.id));
+  for (const message of next.slice(before.length)) {
+    if (message.role === 'user' && !pending.size) continue;
+    if (message.role !== 'tool' || !message.tool_call_id || !pending.delete(message.tool_call_id)) return false;
+  }
+  return !pending.size;
+}
+
 export class ClaudeRecovery {
   readonly #dir: string;
   readonly #key: Buffer;
@@ -61,11 +94,7 @@ export class ClaudeRecovery {
     // that would otherwise be reconstructed, including tool calls and their individual results.
     const sign = (id: string, history: Message[]) => {
       const mac = createHmac('sha256', this.#key).update(context).update(id);
-      for (const message of history) {
-        if (message.role === 'system' || message.role === 'developer') continue;
-        const calls = message.tool_calls?.map(call => [call.id, call.function.name, call.function.arguments]);
-        mac.update(JSON.stringify([message.role, content(message) ?? '', message.tool_call_id, calls ?? []]));
-      }
+      for (const message of history) if (turn(message)) mac.update(turnKey(message));
       return mac.digest('hex');
     };
     const save = (id: string, history: Message[], answer: string) => {
