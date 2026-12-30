@@ -14,6 +14,7 @@ src/mastra/public/
 *.duckdb.wal
 
 .data/
+/.claude/worktrees/factory-*/
 
 # Built by `npm run checks:build`.
 checks/

@@ -38,7 +38,7 @@ import { autoRisk, blockedReason, question, risk } from './risk.js';
 const NAME = 'Claude Code';
 /** `main` is the project's real folder when `path` is the session's own copy of it, and `base` the branch that copy starts from. */
 type Folder = { name: string; path: string; main?: string; base?: string };
-type Place = { chat: string; session: string; path: string; main?: string; base?: string; others: string[]; mains: string[] };
+type Place = { chat: string; session: string; path: string; main?: string; base?: string; others: Folder[]; mains: string[] };
 
 const FULL = '-my-mac';
 /**
@@ -715,7 +715,7 @@ export class ClaudeCode {
     if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
     // Two sessions of one card share its copy, but never work in it at the same time. What one left running in the
     // background counts too, also a command: it can still write files there, and it can be another agent.
-    const folders = new Set(place ? [place.path, ...place.others] : []);
+    const folders = new Set(place ? [place.path, ...place.others.map(other => other.path)] : []);
     if (place?.main && [...this.#runs.values()].some(other => other.working && other.session !== place.session && other.folders.some(path => folders.has(path)))) {
       return reply.fail("Another session of this card is working in the same copy. Wait until it is done. Or open its chat, and answer its question or press Stop while it works. Then send the message again.");
     }
@@ -743,7 +743,12 @@ export class ClaudeCode {
         },
       },
     };
-    writeFileSync(join(files, 'system.txt'), (place ? REAL_FOLDER(place.path) + (place.main ? OWN_COPY(place.path, place.main, place.base) : '') : '') + (system || 'You are a helpful assistant.'), { mode: 0o600 });
+    const scope = place ? REAL_FOLDER(place.path) + (place.main ? OWN_COPY(place.path, place.main, place.base) : '') : '';
+    const extra = place?.others.length
+      ? 'This session also has the following project folders. Use the copy for the repository the card concerns. The same rules apply in each copy.\n' +
+        place.others.map(({ name, path, base }) => `- ${name}${base ? ` (base ${base})` : ''} — ${path}`).join('\n') + '\n\n'
+      : '';
+    writeFileSync(join(files, 'system.txt'), scope + extra + (system || 'You are a helpful assistant.'), { mode: 0o600 });
     writeFileSync(join(files, 'mcp.json'), JSON.stringify(mcp), { mode: 0o600 });
     if (place) {
       run.chat = place.chat;
@@ -781,7 +786,7 @@ export class ClaudeCode {
           ...['--settings', join(files, 'settings.json'), '--permission-mode', this.#gate.mode],
           // The owner can write while a question waits, so this run can be given more messages.
           ...['--input-format', 'stream-json', '--replay-user-messages'],
-          ...place.others.flatMap(path => ['--add-dir', path]),
+          ...place.others.flatMap(({ path }) => ['--add-dir', path]),
           ...(goOn ? ['--resume', goOn.id] : []),
           ...format,
         ],
@@ -845,7 +850,7 @@ export class ClaudeCode {
     const [first, ...others] = await this.#projects(session);
     if (!first) return undefined;
     const mains = [first, ...others].flatMap(({ main }) => main ?? []);
-    return { chat: String(thread), session, path: first.path, main: first.main, base: first.base, others: others.map(({ path }) => path), mains };
+    return { chat: String(thread), session, path: first.path, main: first.main, base: first.base, others, mains };
   }
 
   /** What the owner always allows, read each time so that `always.sh off` counts at once. Lines that this server did not write are left out. */

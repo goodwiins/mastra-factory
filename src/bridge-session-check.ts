@@ -19,6 +19,7 @@ await new Promise<void>(resolve => free.close(() => resolve()));
 const port = address.port;
 
 writeFileSync(claude, `#!${process.execPath}
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const model = process.argv[process.argv.indexOf('--model') + 1];
 const emit = event => console.log(JSON.stringify(event));
@@ -38,7 +39,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (value === 'quiet') break;
     continue;
   }
-  if (value === 'nested') {
+  if (value === 'scope') {
+    const prompt = readFileSync(process.argv[process.argv.indexOf('--append-system-prompt-file') + 1], 'utf8');
+    const others = process.argv.flatMap((key, i) => key === '--add-dir' ? [process.argv[i + 1]] : []);
+    text(JSON.stringify(others.filter(path => prompt.includes(path))));
+  } else if (value === 'nested') {
     text('child start', 'child');
     text('parent answer');
     text('child end', 'child');
@@ -99,6 +104,9 @@ try {
       listen: (id, _thread, came) => { listeners.set(id, came); return () => { listeners.delete(id); }; },
     },
   }).start();
+  const scope = await send(session('primary', 'app', 'source'), 'scope');
+  check('the worker sees both additional worktrees in its instructions and command',
+    scope.words === JSON.stringify([join(data, 'app'), join(data, 'source')]), scope);
   const first = session('one', 'two', 'three'), other = session('three', 'two', 'one');
   await begin(first);
   for (const [kind, id] of [['primary', session('one')], ['reversed', other], ['secondary', session('four', 'two')]]) {
