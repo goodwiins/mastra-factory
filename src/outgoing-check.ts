@@ -83,6 +83,29 @@ git('remote', 'add', 'other', 'https://github.com/other/private.git'); await row
 git('remote', 'rename', 'other', 'upstream'); await row(create, [/other\/private, private/], [/PUBLIC/], own); await row('gh pr merge 5', [/other\/private, private/], [/PUBLIC/], own);
 await row('gh pr merge 5 -R made-up/repo', [/made-up\/repo, PUBLIC/], [], own); await row('gh pr merge https://github.com/made-up/repo/pull/5', [/made-up\/repo, PUBLIC/], [], own);
 git('config', 'remote.origin.gh-resolved', 'base'); await row(create, [/made-up\/repo, PUBLIC/], [], own);
+// Behind `&& true &` the variable is only set in the background.
+await row('R=q/q && true & gh pr merge 5 -R $R', [], [/q\/q/], own); await row('R=made-up/repo && gh pr merge 5 -R $R', [/made-up\/repo, PUBLIC/], [], own);
+// The value of an option is no option: a title can start with `-`.
+await row('gh pr create --draft --title -Rother/private --body y', [/made-up\/repo, PUBLIC/, /DRAFT/], [/other\/private/], own); await row('gh pr create --title x --body -Rother/private', [/made-up\/repo, PUBLIC/], [/other\/private/], own); await row('gh pr create --title -R --body x', [/made-up\/repo, PUBLIC/], [], own); await row('gh pr create -tRother/private -b y', [/made-up\/repo, PUBLIC/], [/other\/private/], own);
+await row('gh pr create --title -draft --body y', [/NOT a draft/], [], own); await row('gh pr create --title -ed --body y', [/NOT a draft/], [], own); await row('gh pr create --title a --body --draft=true', [/NOT a draft/], [], own); await row('gh pr create -t -d -b y', [/NOT a draft/], [], own);
+await row('gh pr create -d -Rmade-up/repo -t x -b y', [/made-up\/repo, PUBLIC/, /DRAFT/], [], own); await row('gh pr create -dRmade-up/repo -t x -b y', [/made-up\/repo, PUBLIC/, /DRAFT/], [], own); await row('gh pr new --title -draft --body y', [/NOT a draft/], [], own);
+await row("gh release create v1 --title v1 --notes \"- Update Readme/docs\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh release create v1 --notes \"- Removed the old flag\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh release create v1 -dn \"- Read a/b\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh release create v1 --notes -Rother/private", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh issue edit 5 -tRead/write", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh issue edit 5 -b \"- Refactor x\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh issue close 5 --comment \"- Read other/private\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh issue close 5 -c -Rother/private", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh pr edit 5 -b \"- Removed x\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh pr review 5 --comment -b \"- Read other/private\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh pr review 5 --comment -R made-up/repo", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh label create x -d \"-Read other/private\"", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+await row("gh workflow run x.yml -f note=- -r -Rother", [/made-up\/repo, PUBLIC/], [/(?:other|eadme|ead)\//], own);
+// Of a command whose letters are not known, only a `-R` of its own is read.
+await row('gh cache delete 5 -xRother/private', [], [/other\/private/], own); await row('gh pr review 5 --comment -Rother/private', [/other\/private/], [/made-up/], own);
+// For secrets `gh` uses no default.
+await row('gh secret set K --body x', [/^(?!Repository)/], [/PUBLIC/, /private,/], own); await row('gh secret set K --body x -R made-up/repo', [/made-up\/repo, PUBLIC/], [], own);
 git('config', 'remote.origin.gh-resolved', 'third/private'); await row(create, [/third\/private/], [/made-up/], own);
 git('config', '--unset', 'remote.origin.gh-resolved'); git('remote', 'set-url', 'upstream', 'git@work:other/private.git'); await row(create, [/^(?!Repository)/], [/PUBLIC/, /private,/], own);
 git('remote', 'rename', 'upstream', 'second'); await row(create, [/made-up\/repo, PUBLIC/], [], own);

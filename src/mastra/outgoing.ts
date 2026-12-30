@@ -223,7 +223,38 @@ const FOLDER_KINDS = /^(pr|issue|discussion|repo|release|label|run|workflow|cach
 /** The letters that stand alone in each command. Every other letter takes a value, which can be tied to it: `-sd`, `-dt x`, `-bx`. */
 const GH_LETTERS: Record<string, string> = {
   'pr merge': 'dmrs', 'pr review': 'acr', 'pr close': 'd', 'pr revert': 'd', 'pr create': 'defw', 'pr comment': 'ew', 'issue create': 'ew', 'issue comment': 'ew', 'issue develop': 'cl', 'repo create': 'c', 'repo delete': 'y', 'repo archive': 'y', 'repo unarchive': 'y',
+  'pr edit': '', 'pr lock': '', 'pr ready': '', 'pr reopen': '', 'pr unlock': '', 'pr update-branch': '', 'issue close': '', 'issue delete': '', 'issue edit': '', 'issue lock': '', 'issue pin': '', 'issue reopen': '', 'issue transfer': '', 'issue unlock': '', 'issue unpin': '',
+  'discussion create': '', 'discussion comment': '', 'discussion edit': '', 'release create': 'dp', 'release edit': '', 'release delete': 'y', 'release delete-asset': 'y', 'release upload': '', 'label create': 'f', 'label edit': '', 'label delete': '', 'label clone': 'f',
+  'repo edit': '', 'repo rename': 'y', 'repo sync': '', 'repo fork': '', 'run rerun': 'd', 'run cancel': '', 'run delete': '', 'workflow run': '', 'workflow enable': '', 'workflow disable': '',
+  'secret set': 'u', 'secret delete': 'u', 'secret remove': 'u', 'variable set': '', 'variable delete': '', 'variable remove': '',
 };
+/** More options that take the next word. Two of them stand alone in one command. */
+const GH_TEXT = /^--(notes|notes-file|notes-start-tag|discussion-category|target|tag|comment|template|color|category|field|raw-field|ref|job|env|env-file|repos|app)$/;
+const GH_STANDS: Record<string, string> = { 'pr review': '--comment', 'repo edit': '--template' };
+/**
+ * Which words of a `gh` command are the value of the option in front of them, and what is tied to a `-R`: `-Ra/b`, `-dRa/b`. The letters of a
+ * command that is not in `GH_LETTERS` are not known, so there only a `-R` in front counts, and of one behind other letters it is not clear what it is.
+ */
+function readOptions(rest: string[]): { isValue: boolean[]; tied?: string } {
+  const command = `${rest[0]} ${rest[1]}`, alone = GH_LETTERS[command], isValue: boolean[] = [];
+  let next = false, tied: string | undefined;
+  for (const word of rest) {
+    isValue.push(next);
+    // A text such as `- Removed a/b` is no option.
+    if (next || !/^--?[a-zA-Z]/.test(word)) {
+      next = false;
+      continue;
+    }
+    if (word.startsWith('--')) {
+      next = (GH_VALUE.test(word) || GH_TEXT.test(word)) && GH_STANDS[command] !== word;
+      continue;
+    }
+    const letters = [...word.slice(1)], at = letters.findIndex(letter => letter === 'R' || (alone !== undefined && !alone.includes(letter)));
+    next = at >= 0 && at === letters.length - 1;
+    if (letters[at] === 'R' && word !== '-R') tied ??= alone === undefined && at > 0 ? '' : letters.slice(at + 1).join('').replace(/^=/, '');
+  }
+  return { isValue, tied };
+}
 /**
  * The repository that a `gh` command names as the thing it works on: `gh repo delete a/b`, `gh pr merge https://github.com/a/b/pull/5`. It is
  * empty when that is another one and not clear, and there is none when the command works on the repository of its folder.
@@ -262,12 +293,13 @@ function worksOn([kind = '', verb = '', ...words]: string[]): string | undefined
 }
 /**
  * The repository on GitHub that `gh` takes for a folder. With several remotes that is the one set as the default, or else upstream, github and
- * origin in this order. There is none when the first of them has an address that is not read, or when it is not clear which one is first.
+ * origin in this order. For secrets it takes neither. There is none when the first of them has an address that is not read, or when it is not clear which one is first.
  */
-async function folderRepository(folder: string, github: (url: string) => string | undefined): Promise<string | undefined> {
+async function folderRepository(folder: string, github: (url: string) => string | undefined, secrets: boolean): Promise<string | undefined> {
   const lines = async (...args: string[]) => (await git(folder, args).catch(() => '')).split('\n').filter(Boolean);
   const first = ['origin', 'github', 'upstream'], rank = (name: string) => -first.indexOf(name.toLowerCase());
   const remotes = (await lines('remote')).sort((a, b) => rank(a) - rank(b));
+  if (secrets && remotes.length > 1) return undefined;
   const address = async (name: string) => github((await lines('remote', 'get-url', name))[0]?.trim() ?? '');
   const settings = new Map((await lines('config', '--get-regexp', String.raw`^remote\..*\.gh-resolved$`)).map(line => [line.slice(7, line.lastIndexOf('.gh-resolved')), line.slice(line.lastIndexOf('.gh-resolved') + 13).trim()]));
   const set = remotes.find(name => settings.get(name));
@@ -279,27 +311,28 @@ async function folderRepository(folder: string, github: (url: string) => string 
 }
 async function github(command: string, args: string[], folder: string, where: Where, options: Options): Promise<Outgoing> {
   const rest = apart(args).own;
+  // `gh pr new` is `gh pr create`.
+  if (rest[1] === 'new') rest[1] = 'create';
+  const { isValue, tied } = readOptions(rest);
   const value = (...flags: string[]) => {
     for (let i = 0; i < rest.length; i++) {
+      if (isValue[i]) continue;
       if (flags.includes(rest[i])) return rest[i + 1];
       const flag = flags.find(name => rest[i].startsWith(`${name}=`));
       if (flag) return rest[i].slice(flag.length + 1);
     }
     return undefined;
   };
-  // A `-R` that is tied to other letters is not read, and then no repository is shown.
-  const tied = rest.find(word => /^-[a-zA-Z]*R./.test(word) || /^-[a-zA-Z]+R$/.test(word));
-  const asked = value('-R', '--repo') ?? (tied === undefined ? undefined : (/^-R(.+)/.exec(tied)?.[1] ?? ''));
-  // `gh pr new` is `gh pr create`.
-  if (rest[1] === 'new') rest[1] = 'create';
+  // Behind other letters, as in `-dR a/b`, it is empty, and then no repository is shown.
+  const asked = value('-R', '--repo') ?? tied;
   const target = worksOn(rest);
   let name = /^(?:https:\/\/)?(?:github\.com\/)?([\w-]+\/[\w.-]+)$/.exec(asked ?? '')?.[1];
   if (target !== undefined) name = asked === undefined || name === target ? target || undefined : undefined;
-  else if (!name && asked === undefined && rest[0] !== 'api') name = await folderRepository(folder, options.github ?? (url => GITHUB.exec(url)?.[1]));
+  else if (!name && asked === undefined && rest[0] !== 'api') name = await folderRepository(folder, options.github ?? (url => GITHUB.exec(url)?.[1]), /^(secret|variable)$/.test(rest[0] ?? ''));
   const facts = [name ? (await aboutRepository(name, options)).words : ''];
   let inFile: string | undefined, routine: Outgoing['routine'];
   if (rest[0] === 'pr' && rest[1] === 'create') {
-    facts.push(rest.some(word => /^(--draft(=true)?|-[efw]*d[a-zA-Z]*)$/.test(word)) ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
+    facts.push(rest.some((word, index) => !isValue[index] && /^(--draft(=true)?$|-[efw]*d)/.test(word)) ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
     // `--body "$(cat file)"` hides the text as well.
     const file = value('--body-file', '-F') ?? /--body[= ]\s*"?\$\(\s*cat\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`<)]+))\s*\)/.exec(command)?.slice(1).find(Boolean);
     if (file && file !== '-') {

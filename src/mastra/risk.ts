@@ -8,7 +8,7 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { hereDocuments, writes } from './programs.js';
+import { type HereDocument, hereDocuments, joined, languageOf, writes } from './programs.js';
 
 export type Where = {
   /** The folder the call runs in. */
@@ -38,6 +38,8 @@ type Budget = {
   bytes: number;
   /** The paths that the call's own commands may write, in small letters, each with the files on the disk that it can become a copy of. */
   wrote: Map<string, Set<string>>;
+  /** What the call puts into such a path, as far as it stands in the call: a here-document, or what `echo` prints. */
+  texts: Map<string, string[]>;
   /** Every folder that a part of the call may run in. */
   folders: Set<string>;
   /** Whether the call, or a script that it runs, shows a push. */
@@ -47,7 +49,7 @@ type Budget = {
 };
 /** How long one tool call may be read, in milliseconds. */
 const TIME_MAX = 2000;
-const newBudget = (time = TIME_MAX): Budget => ({ until: performance.now() + time, bytes: 0, wrote: new Map(), folders: new Set(), pushes: false, read: new Map() });
+const newBudget = (time = TIME_MAX): Budget => ({ until: performance.now() + time, bytes: 0, wrote: new Map(), texts: new Map(), folders: new Set(), pushes: false, read: new Map() });
 /** For several commands that are judged one by one: together they get this many milliseconds. */
 export const sharing = (where: Where, time: number): Where => ({ ...where, budget: newBudget(time) });
 /** Ends the reading when it takes too long. `shell`, `mayPublish` and `risk` then treat what they were given as something that cannot be read. */
@@ -104,6 +106,7 @@ const INTERPRETERS = /^(python[\d.]*|node|nodejs|deno|bun|perl|ruby|php|osascrip
 const INTERPRETER_VALUES: Record<string, RegExp> = {
   python: /^(-[a-zA-Z]*[WX]|--check-hash-based-pycs)$/,
   node: /^(-[rC]|--(require|import|(experimental-)?loader|conditions|env-file(-if-exists)?|input-type|title|watch-path|disable-warning|unhandled-rejections|dns-result-order|max-http-header-size|openssl-config|localstorage-file|redirect-warnings|diagnostic-dir|(cpu|heap)-prof-\w+|test-(\w+-pattern|coverage-\w+|reporter|reporter-destination|concurrency|timeout|shard|global-setup)))$/,
+  tsx: /^(-[rCPO]|--(tsconfig|project|require|import|loader|conditions|env-file|input-type|compiler-options|compilerOptions))$/,
   deno: /^(-[cL]|--(config|import-map|lock|cert|location|seed|ext|log-level|preload|require|import))$/,
   bun: /^(-[rdlF]|--(preload|require|import|define|loader|filter|env-file|cwd|port|conditions|shell|title))$/,
   ruby: /^-[rIC]$/, perl: /^-I$/, php: /^-[cdz]$/, lua: /^-l$/,
@@ -137,7 +140,29 @@ const ASSIGNS = /^[A-Za-z_]\w*\+?=/;
 const BY_TEXT = 'runs text as a command, so its effect cannot be read';
 const AS_TEXT = 'runs commands it is given as text, so their effect cannot be read';
 /** The options that give an interpreter its program on the command line. */
-const inline = (name: string) => (name.startsWith('python') ? /^-[a-zA-Z]*c$/ : name === 'php' ? /^-r$/ : /^(-[a-zA-Z]*[eE]|--eval|-p|--print)$/);
+const inline = (name: string) => (name.startsWith('python') ? /^-[a-zA-Z]*c$/ : name === 'php' ? /^-r$/ : /^(-[a-zA-Z]*[eE]|--eval(=[^]*)?|-p|--print(=[^]*)?)$/);
+/** The options of `uv run` and its kind that take the next word as their value. */
+const RUN_VALUES = /^(-[npCP]|--(name|prefix|cwd|with|with-editable|with-requirements|python|extra|group|only-group|no-group|env-file|directory|project|package|index|index-url|env))$/;
+const STARTS_RUN = /^(uv|poetry|pipenv|pdm|hatch|conda|rye|pixi)$/;
+/** The place of what `uv run` and its kind start. */
+function startAt(words: Command) {
+  let at = words.indexOf('run') + 1;
+  while (words[at]?.startsWith('-') && words[at] !== '-') at += RUN_VALUES.test(words[at]!) ? 2 : 1;
+  return at;
+}
+/** The same as a command of its own. Any other command stays as it is. */
+function started(words: Command): Command {
+  if (!STARTS_RUN.test(basename(words[0] ?? '')) || !words.includes('run')) return words;
+  const rest = words.slice(startAt(words));
+  return rest[0] === '-' || /\.py$/.test(rest[0] ?? '') ? ['python3', ...rest] : rest;
+}
+/** `npx tsx@4` starts `tsx`. */
+const unversioned = (name: string) => name.replace(/(?<=.)@[^/@]*$/, '');
+const interpreterValues = (name: string) => INTERPRETER_VALUES[/^(tsx|ts-node)$/.test(name) ? 'tsx' : name.replace(/js$|[\d.]+$/, '')];
+/** A word in front of the script that is no script: `bun run a.ts`, `tsx watch a.ts`. */
+const isVerb = (name: string, word: string) => (word === 'run' && /^(deno|bun)$/.test(name)) || (word === 'watch' && name === 'tsx');
+/** What runs a program that it is given as text. */
+const runsPrograms = (word: string) => INTERPRETERS.test(basename(word)) || /^(tsx|ts-node)$/.test(basename(word));
 /** Commands that only read what they are given. They may name paths outside the project. */
 const READERS =
   /^(cat|ls|ll|grep|egrep|fgrep|rg|ag|head|tail|wc|stat|file|du|df|diff|cmp|which|whereis|type|echo|printf|pwd|date|test|\[|\[\[|cut|tr|jq|yq|less|more|bat|tree|realpath|dirname|basename|readlink|cd|pushd|popd|true|false|:|sleep|wait|ps|pgrep|lsof|uname|whoami|id|hostname|sw_vers|nproc|sysctl|md5|md5sum|shasum|sha256sum|column|comm|nl|tac|rev|seq|strings|xxd|hexdump|od|fd|for|case|function|local|return|break|continue|read|shift|exit)$/;
@@ -949,11 +974,11 @@ function scriptOf(name: string, words: string[], from: string[], where: Where): 
   if (SHIPS.test(title)) return `runs the package script ${title.slice(0, 40)}, whose name says it ships or destroys something`;
   const judged = (manifest: string | undefined) => {
     let scripts: Record<string, unknown> = {};
-    const text = manifest && contents(manifest)?.text;
+    const found = manifest ? contents(manifest) : undefined, text = found?.text;
     try {
       if (manifest) scripts = JSON.parse(text ?? '').scripts ?? {};
     } catch {
-      return `runs a package script that could not be read${text === undefined || publishes(text) ? ', and so maybe pushes to a remote' : ''}`;
+      return `runs a package script that could not be read${text === undefined || found!.size > LOOK_MAX || publishes(text) ? ', and so maybe pushes to a remote' : ''}`;
     }
     if (typeof scripts[title] !== 'string' && !run) return undefined;
     const parts = [`pre${title}`, title, `post${title}`].map(part => {
@@ -971,12 +996,13 @@ const SCRIPTS_MAX = 512 * 1024;
 const LOOK_MAX = 1024 * 1024;
 /** How many paths are kept of those that one tool call writes. */
 const WROTE_MAX = 64;
-/** Which program a script file is for: by its first line, then by its ending. */
-function kind(text: string, file: string): 'shell' | 'code' {
+const ENDINGS: Record<string, string> = { py: 'python3', js: 'node', mjs: 'node', cjs: 'node', ts: 'node', rb: 'ruby', pl: 'perl', php: 'php', lua: 'lua', tcl: 'tclsh' };
+/** Which program a script file is for: by its first line, then by its ending. All shells are `shell`. */
+function kind(text: string, file: string): string {
   const first = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(text);
   const program = first ? basename(basename(first[1]!) === 'env' ? (first[2] ?? '') : first[1]!) : '';
-  if (program) return SHELLS.test(program) ? 'shell' : 'code';
-  return /\.(py|js|mjs|cjs|ts|rb|pl|php|lua|tcl)$/.test(file) ? 'code' : 'shell';
+  if (program) return SHELLS.test(program) ? 'shell' : program;
+  return ENDINGS[/\.(\w+)$/.exec(file)?.[1] ?? ''] ?? 'shell';
 }
 /** A program for this Mac or for Linux by its first bytes, Mach-O or ELF. A real one has a zero byte among them. Without one, a shell runs the file. */
 const COMPILED = /^(\xfe\xed\xfa[\xce\xcf]|[\xce\xcf]\xfa\xed\xfe|\xca\xfe\xba\xbe|\x7fELF)[^]*\0/;
@@ -1018,7 +1044,7 @@ function inside(what: string, text: string, key: string, where: Where): string |
   // A script that runs itself is being read already.
   if (above.includes(key)) return TOO_DEEP;
   // What was found before still holds, unless more is known by now of what the call writes and where it goes.
-  const known = [above.length, budget.folders.size, budget.pushes, ...[...budget.wrote.values()].map(from => from.size)], id = `${known.join(' ')} ${key}`;
+  const known = [above.length, budget.folders.size, budget.pushes, [...budget.texts.values()].reduce((sum, one) => sum + one.length, 0), ...[...budget.wrote.values()].map(from => from.size)], id = `${known.join(' ')} ${key}`;
   if (!budget.read.has(id)) budget.read.set(id, insideOnce(what, text, key, where));
   return budget.read.get(id);
 }
@@ -1031,16 +1057,20 @@ function insideOnce(what: string, text: string, key: string, where: Where): stri
   // These reasons are compared word for word in auto mode, where they give advice and nobody is asked. They stay as they are.
   if (LOCKED.includes(reason)) return reason;
   // What cannot be read asks by its words, as a command that cannot be read does. Without such words the slower second look is not needed.
-  // A line that is only a comment starts nothing.
-  const told = text.replace(/^[ \t]*#.*$/gm, '');
+  // A line that is only a comment starts nothing, and neither does an alias that the text does not use, as in the settings of a shell.
+  const quiet = /^[ \t]*(?:#.*|alias[ \t]+([\w.-]+)=(?:'[^'\n]*'|"[^"\n]*"|[^\s;&|'"]*)[ \t]*(?:[ \t]#.*)?)$/gm, used = new Set(text.replace(quiet, '').match(/[\w.-]+/g));
+  // An alias can stand for another one.
+  for (let pass = 0; pass < 5; pass++) for (const [line, name] of text.matchAll(quiet)) if (name && used.has(name)) for (const word of line.match(/[\w.-]+/g) ?? []) used.add(word);
+  const told = text.replace(quiet, (line, name?: string) => (name && used.has(name) ? line : ''));
   if (!OWNER.test(reason) && publishes(told) && mayPublish(told, deeper)) return pushesIn(what);
   return `runs ${what}, which ${reason}`;
 }
 /**
  * Why a script file needs the owner, by what is in it now. A shell script is read as a command. Other code is not followed: it asks when
- * its text shows a push or a change on GitHub. So does a script that is too large to be judged.
+ * its text shows a push or a change on GitHub, or a change of a file with rules. A script that is too large to be judged is only searched for a
+ * push. `as` is what runs it: `shell`, or the name of an interpreter.
  */
-function onDisk(named: string, where: Where, as?: 'shell' | 'code'): string | undefined {
+function onDisk(named: string, where: Where, as?: string): string | undefined {
   // The start files of installed packages are not read: `npx` runs the same ones, and `pnpm` writes them as shell scripts.
   if (/\/node_modules\/\.bin\/[^/]+$/.test(resolve(where.cwd, home(named, where.cwd)))) return undefined;
   const found = look(named, where);
@@ -1055,7 +1085,8 @@ function onDisk(named: string, where: Where, as?: 'shell' | 'code'): string | un
     budget.folders.add(dirname(at));
     return inside(what, text, `${at} ${where.cwd}`, { ...where, been: undefined });
   }
-  return shows(text, sort) ? pushesIn(what) : fits ? undefined : `runs ${what}, which is too large to read`;
+  if (shows(text, sort)) return pushesIn(what);
+  return fits ? programChanges(sort, text, [], where, what) : `runs ${what}, which is too large to read`;
 }
 
 /** Commands that write the last file they name, from the others. */
@@ -1081,13 +1112,16 @@ function targets(name: string, args: string[]): Set<string> {
  * Keeps the folders that a text may be in and the paths that it may write, before any of its commands is judged. Whether a write takes place, and
  * whether it comes before the script runs, is not known: it only adds a reason to ask, and what is in the file now counts as well.
  */
-function remember(commands: Command[], text: string, where: Where) {
-  const { wrote, folders } = where.budget!;
+function remember(commands: Command[], text: string, documents: HereDocument[], where: Where) {
+  const { wrote, texts, folders } = where.budget!, order = new Map(commands.map((words, index) => [words, index]));
   where.budget!.pushes ||= publishes(text);
   const moves = new Set<string>();
   for (const words of commands) {
-    const [first = '', ...args] = bare(apart(words).own).self;
+    const { own } = apart(words), { self } = bare(own), [first = '', ...args] = self;
     if (MOVES.test(basename(first))) plain(args).forEach(arg => moves.add(arg));
+    // What `env -C a` and its kind start runs there.
+    if (self.length < own.length && self.length) sentTo(own.slice(0, own.length - self.length)).forEach(one => moves.add(one));
+    if (STARTS_RUN.test(basename(first)) && args.includes('run')) sentTo(args.slice(0, startAt(self) - 1)).forEach(one => moves.add(one));
   }
   // A `cd` can fail or move only a part of the line, as in `cd a | b`, and a loop or a function can run it again. So each can start from every
   // folder that one of them leads to. The loop also goes through the folders that it adds.
@@ -1109,15 +1143,27 @@ function remember(commands: Command[], text: string, where: Where) {
       // Once there are too many, no script is looked up among them any more.
       if (wrote.size <= WROTE_MAX) wrote.set(at, known);
     };
-    files.forEach((word, index) => /^>>?$/.test(files[index - 1] ?? '') && keep(word, []));
+    /** The same with what is put into it. */
+    const put = (word: string) => {
+      keep(word, []);
+      const at = place(word, here).toLowerCase(), name = basename(word);
+      const known = [words, ...sources(commands, order.get(words)!, here)].flatMap(one => prints(one, here).texts).concat(documents.filter(one => `${one.before} ${one.after}`.includes(name)).map(one => one.program));
+      if (known.length && wrote.size <= WROTE_MAX) texts.set(at, [...new Set([...(texts.get(at) ?? []), ...known])]);
+    };
+    files.forEach((word, index) => /^>>?$/.test(files[index - 1] ?? '') && put(word));
     const [name = '', ...args] = basename(first) === 'git' ? rest : [basename(first), ...rest], named = args.filter(arg => !arg.startsWith('-'));
-    if (name === 'tee') named.forEach(word => keep(word, []));
+    if (name === 'tee') named.forEach(put);
     // `ln -s a/b` makes a link `b` here.
     if (COPIES.test(name) && named.length === 1) args.push(basename(named[0]!));
     if (COPIES.test(name)) {
       // Each of the others can be what is copied, also one that can name the place as well.
       const from = named.flatMap(word => mayBeIn(here).flatMap(cwd => origins(place(folderBefore(word), { ...here, cwd }), here)));
-      targets(name, args).forEach(word => keep(word, from));
+      const known = named.flatMap(word => texts.get(place(word, here).toLowerCase()) ?? []);
+      targets(name, args).forEach(word => {
+        keep(word, from);
+        const at = place(word, here).toLowerCase();
+        if (known.length && wrote.size <= WROTE_MAX) texts.set(at, [...new Set([...(texts.get(at) ?? []), ...known])]);
+      });
     }
   }
 }
@@ -1142,7 +1188,7 @@ function origins(at: string, where: Where): string[] {
   return found;
 }
 /** Why a script that the same tool call may write needs the owner: what it will hold is not on the disk yet. */
-function written(named: string, where: Where, as?: 'shell' | 'code'): string | undefined {
+function written(named: string, where: Where, as?: string): string | undefined {
   const at = place(named, where), what = `the script ${basename(named).slice(0, 40)}`;
   if (where.budget!.wrote.size > WROTE_MAX) return `runs ${what}, and writes too many files to tell which of them it is, and so maybe pushes to a remote`;
   if (!above(at, where).length) return undefined;
@@ -1151,13 +1197,19 @@ function written(named: string, where: Where, as?: 'shell' | 'code'): string | u
     const found = one === at ? undefined : look(one, where);
     return found && (found.text === undefined || shows(found.text, as ?? kind(found.text, one)));
   });
-  return where.budget!.pushes || copied() ? pushesIn(`${what}, written in this same command`) : `runs ${what}, which this same command writes`;
+  if (where.budget!.pushes || copied()) return pushesIn(`${what}, written in this same command`);
+  const texts = (where.budget!.texts.get(at.toLowerCase()) ?? []).map((text, index) => {
+    const sort = as ?? kind(text, at);
+    return sort === 'shell' ? inside(what, text, `${at} ${index} ${where.cwd}`, { ...where, been: undefined }) : programChanges(sort, text, [], where, what);
+  });
+  const copies = origins(at, where).filter(one => one !== at).map(one => onDisk(one, where, as));
+  return strongest([...texts, ...copies, `runs ${what}, which this same command writes`]);
 }
 /**
  * Why a script file needs the owner, for what is in it now and for what the same call may write to it. Without a whole path it is looked up in
  * every folder that the command may run in.
  */
-function file(named: string, where: Where, as?: 'shell' | 'code'): string | undefined {
+function file(named: string, where: Where, as?: string): string | undefined {
   const places = home(named, '.').startsWith('/') ? [where] : mayBeIn(where).map(cwd => ({ ...where, cwd }));
   return strongest(places.flatMap(here => {
     // First what is quick, so that a script which takes all the time there is does not also end the reading of the command that runs it.
@@ -1198,6 +1250,12 @@ function asText(words: Command, at: number, next: number): string | undefined {
   return ['env', (joined || (rest.shift() ?? '')).replaceAll(String.raw`\_`, ' '), ...rest.map(quoted)].join(' ');
 }
 
+/** The options that start a command in another folder: `env -C a`, `git -C a bisect run`, `pnpm --dir a exec`, `uv run --directory a`. */
+const IN_FOLDER = /^(?:-C|-D|--(?:chdir|directory|dir|cwd|prefix))$/;
+/** The folders that the words in front of a command send it to. */
+function sentTo(words: Command): string[] {
+  return words.flatMap((word, index) => (IN_FOLDER.test(words[index - 1] ?? '') ? [word] : (/^--(?:chdir|directory|dir|cwd|prefix)=(.+)$/.exec(word)?.slice(1) ?? [])));
+}
 /**
  * The command itself, behind what only starts it: `if X=1 nice -n 5 bash a.sh` gives `bash a.sh`. `by` are the programs that start it. `alone`
  * and `acts` step over the same words and judge them on the way. What they learn to step over, this has to learn as well, and the other way round.
@@ -1264,7 +1322,7 @@ function shellWords(name: string, args: string[]): { own: string[]; files: strin
  */
 function runs(words: Command, where: Where): (string | undefined)[] {
   const { self: [first = '', ...args], by } = bare(words);
-  const name = basename(first);
+  const name = unversioned(basename(first));
   const found = [...by, first].filter(one => one.includes('/')).map(one => file(one, where));
   if (SHELLS.test(name)) {
     const { own, files, unread } = shellWords(name, args);
@@ -1277,10 +1335,14 @@ function runs(words: Command, where: Where): (string | undefined)[] {
     else if (has(args, /^-[a-zA-Z]*c$/) && publishes(args.join(' '))) found.push(BY_TEXT);
     if (unread) found.push(AS_TEXT);
   }
-  if (INTERPRETERS.test(name)) {
-    const values = INTERPRETER_VALUES[name.replace(/js$|[\d.]+$/, '')];
+  // `uv run --with x a.py` and `poetry run python a.py`.
+  if (STARTS_RUN.test(name) && args.includes('run')) found.push(...runs(started([first, ...args]), where));
+  // `source x.sh` runs the file in this shell.
+  if (/^(source|\.)$/.test(name) && args[0]) found.push(file(args[0], where, 'shell'));
+  if (runsPrograms(name)) {
+    const values = interpreterValues(name);
     // `deno run x.ts` and `bun run x.ts` name the file after `run`. A package script of that name is read further down.
-    const at = args.findIndex((arg, index) => !arg.startsWith('-') && !values?.test(args[index - 1] ?? '') && !(arg === 'run' && /^(deno|bun)$/.test(name)));
+    const at = args.findIndex((arg, index) => !arg.startsWith('-') && !values?.test(args[index - 1] ?? '') && !isVerb(name, arg));
     const before = (index: number) => (index < 0 ? args : args.slice(0, index)), options = before(at);
     const typed = (index: number) => has(before(index), inline(name), '-') || name === 'osascript' || args[index] === 'eval';
     // `-m` names a module and not a file, and `node --check x.mjs` runs nothing. What `--import` and its kind load runs in any case.
@@ -1288,12 +1350,14 @@ function runs(words: Command, where: Where): (string | undefined)[] {
     const loads = options.flatMap((option, index) => LOADS.exec(option)?.slice(1).map(one => one || (options[index + 1] ?? '')) ?? []);
     // The first word that is no option is read as well, also when it is the value of one: which options name code is not known for all of them.
     const named = new Set([...loads, ...[args.findIndex(arg => !arg.startsWith('-')), at].map(index => (idle(index) ? '' : (args[index] ?? '')))]);
-    found.push(...[...named].filter(Boolean).map(one => file(one, where, 'code')));
+    found.push(...[...named].filter(Boolean).map(one => file(one, where, name)));
     // With the values of the options known, this finds more than `alone` does.
     if (typed(at)) found.push('runs a program written on the command line, so its effect cannot be read');
     else if (at < 0 && !has(options, '--test', '--version', '-v', '-V', '--help', '-h', 'run')) found.push('runs a program it is given as text, so its effect cannot be read');
   }
   if (/^(npm|pnpm|yarn|bun)$/.test(name)) found.push(script(name, args, where));
+  // `pnpm tsx a.ts` starts a program of an installed package.
+  if (/^(pnpm|yarn)$/.test(name) && runsPrograms(args[behindOptions(name, args, 0)] ?? '')) found.push(...runs(args.slice(behindOptions(name, args, 0)), where));
   return found;
 }
 
@@ -1375,13 +1439,43 @@ function alone(words: Command, where: Where, piped = false): string | undefined 
   const reason = weighty([...found, acts(words, found.some(Boolean) ? { ...where } : where, piped, scripts, reader)]);
   // A smaller reason does not hide a change of the rules: `rm .claude/settings.json`, `perl -pi -e x .claude/settings.json`.
   // Only a word that is one path counts: a text for `ssh` or a program on the command line often only reads such a file.
-  if (!reason || OWNER.test(reason) || reader || onlyReads(name, args) || JUDGED_BY_WHAT_THEY_RUN.test(name) || WRAPPERS.test(name) || (name === 'find' && !has(args, '-delete')) || (name === 'git' && GIT_READS.test(gitVerb(args) ?? ''))) return reason;
+  const moves = name === 'git' && gitVerb(args) === 'mv', clears = name === 'find' && findChanges(args);
+  if ((!reason && !moves && !clears) || (reason && OWNER.test(reason)) || reader || onlyReads(name, args) || JUDGED_BY_WHAT_THEY_RUN.test(name) || WRAPPERS.test(name)) return reason;
+  if ((name === 'find' && !clears) || (name === 'git' && GIT_READS.test(gitVerb(args) ?? ''))) return reason;
+  // A program given as text is judged by what it writes. Only with `-i` do Perl and Ruby write the files that they are given.
+  if (reason?.startsWith('runs a program') && !(/^(perl|ruby)$/.test(name) && has(args, /^-(?![MI])\w*i/))) return reason;
+  const spared = sparedWords(name, args);
   for (const [index, word] of args.entries()) {
     inTime(where);
+    if (spared.has(index)) continue;
     const value = word.replace(/^(-[^=]*|of)=/, '');
     if (!scripts.includes(index) && !/^[<>|-]|[\s;()'"]/.test(value) && !value.includes('://') && writing(value, where) === OWN_RULES) return `names ${value.slice(0, 80)}, and so maybe ${OWN_RULES}`;
   }
   return reason;
+}
+const EXECUTES = /^-(exec|execdir|ok|okdir)$/;
+/** Whether `find` removes or changes the files that it finds. */
+function findChanges(args: string[]) {
+  const run = args.findIndex(arg => EXECUTES.test(arg)), program = run < 0 ? '' : basename(args[run + 1] ?? '');
+  return has(args, '-delete') || /^(rm|rmdir|unlink|mv|trash|truncate|shred|chmod)$/.test(program) || (/^(g?sed|perl|ruby)$/.test(program) && has(args.slice(run + 2), /^-(?![MI])\w*i/, '--in-place'));
+}
+/** The places in `args` of words that a command leaves alone: `find . -not -path './.claude/*' -delete`, `git clean -e .claude`. */
+function sparedWords(name: string, args: string[]): Set<number> {
+  const spared = new Set<number>();
+  if (name === 'git') args.forEach((arg, index) => (/^(-e|--exclude)$/.test(args[index - 1] ?? '') || arg.startsWith('--exclude=')) && spared.add(index));
+  if (name !== 'find') return spared;
+  // The folders to search come first. What `-exec` runs is judged by itself.
+  const starts = args.findIndex(arg => /^[-(!]/.test(arg)), pruned = args.lastIndexOf('-prune'), run = args.findIndex(arg => EXECUTES.test(arg));
+  let depth = 0;
+  args.forEach((arg, index) => {
+    if (depth) depth += arg === '(' ? 1 : arg === ')' ? -1 : 0;
+    else if (/^(-not|!)$/.test(arg)) {
+      if (args[index + 1] === '(') depth = 1;
+      else spared.add(index + 1).add(index + 2);
+    }
+    if (depth || (starts >= 0 && index > starts && index < pruned) || /^-newer/.test(args[index - 1] ?? '') || (run >= 0 && index > run)) spared.add(index);
+  });
+  return spared;
 }
 /** Commands whose words belong to something else, which is judged by itself, or that only read the file they name. */
 const JUDGED_BY_WHAT_THEY_RUN = /^(ssh|source|\.|sudo|doas|bash|sh|zsh|dash|ksh|npx|bunx|pnpx|uvx|pipx)$/;
@@ -1436,24 +1530,30 @@ function copiesFound(commands: Command[], text: string, where: Where) {
     return looks && by.some(program => basename(program) === 'xargs') && copies(one).length > 0;
   });
 }
-/** Why a program that is given as text needs the owner, by the files that it writes and the commands that it starts. What it only reads is no reason. */
-function programChanges(program: string, where: Where): string | undefined {
-  const { places, unknown, named, commands } = writes(program, () => inTime(where));
+/**
+ * Why a program that is given as text needs the owner, by the files that it writes and the commands that it starts. What it only reads is no
+ * reason. `name` runs it, and `given` are the words of its command, which it can use as paths. `what` names a program in a file of its own. That
+ * is often longer, so there only a text counts that leads to the place it writes to.
+ */
+function programChanges(name: string, program: string, given: string[], where: Where, what?: string): string | undefined {
+  inTime(where);
+  const { places, unknown, named, commands, leading } = writes(program, languageOf(basename(name)), () => inTime(where));
   const kept = (path: string) => {
     inTime(where);
     const reason = writing(path, where);
-    return reason && OWNER.test(reason) ? `runs a program that names ${path.slice(0, 80)}, and so maybe ${reason}` : undefined;
+    return reason && OWNER.test(reason) ? `runs ${what ?? 'a program'} that names ${path.slice(0, 80)}, and so maybe ${reason}` : undefined;
   };
+  const counts = (one: string) => !what || (!/\s|\.claude\/worktrees\/?$/.test(one) && (one.includes('/') || joined(program, one)));
   for (const path of places) {
     const reason = kept(path);
     if (reason) return reason;
   }
   // The place of a file that it writes is not known, so it can be any file with rules that it names, or one in the folder where it runs.
-  const maybe = unknown ? (named.find(one => ownRules(home(one, where.cwd))) ?? (kept('x') && where.cwd)) : undefined;
-  if (maybe) return `runs a program that names ${maybe.slice(0, 80)}, and so maybe ${OWN_RULES}`;
+  const maybe = unknown ? ([...(what ? leading() : named), ...given.filter(word => !/[\s;()'"]/.test(word))].find(one => ownRules(home(one, where.cwd)) && counts(one)) ?? (kept('x') && where.cwd)) : undefined;
+  if (maybe) return `runs ${what ?? 'a program'} that names ${maybe.slice(0, 80)}, and so maybe ${OWN_RULES}`;
   for (const command of commands) {
     const reason = shell(command, { ...where });
-    if (reason && OWNER.test(reason)) return `runs a program, which ${reason}`;
+    if (reason && OWNER.test(reason)) return `runs ${what ?? 'a program'}, which ${reason}`;
   }
   return undefined;
 }
@@ -1482,7 +1582,8 @@ function acts(words: Command, where: Where, piped: boolean, scripts: number[], r
     const set = words.slice(1, next).some(word => ASSIGNS.test(word) && steers(word)) ? STEERS : undefined;
     if (text !== undefined) return weighty([set, shell(text, where)]);
     if (next >= words.length) return set ?? (name === 'env' ? 'prints the environment, which can hold secrets' : undefined);
-    return weighty([set, alone(words.slice(next), where, piped || name === 'xargs')]);
+    const [folder] = name === 'env' ? sentTo(words.slice(1, next)) : [];
+    return weighty([set, alone(words.slice(next), folder ? { ...where, cwd: place(folder, where) } : where, piped || name === 'xargs')]);
   }
   // A package script or a script file that clears its own build folder is normal work. From Claude's own hand, every `rm` asks.
   const clears = where.scripts && /^(rm|rmdir|rimraf)$/.test(name) && plain(args).every(arg => !writing(arg, where));
@@ -1505,18 +1606,18 @@ function acts(words: Command, where: Where, piped: boolean, scripts: number[], r
     if (target) return `runs the target ${target.slice(0, 40)}, whose name says it ships or destroys something`;
   }
   if (INTERPRETERS.test(name)) {
-    const first = args.findIndex(arg => !arg.startsWith('-'));
+    const values = interpreterValues(name), first = args.findIndex((arg, index) => !arg.startsWith('-') && !values?.test(args[index - 1] ?? ''));
     const options = first < 0 ? args : args.slice(0, first);
-    if (has(options, inline(name), '-') || name === 'osascript' || args[first] === 'eval') return weighty(['runs a program written on the command line, so its effect cannot be read', programChanges(args.join('\n'), where)]);
+    if (has(options, inline(name), '-') || name === 'osascript' || args[first] === 'eval') return weighty(['runs a program written on the command line, so its effect cannot be read', programChanges(name, args.join('\n'), args, where)]);
     const asks = has(options, '--test', '--version', '-v', '-V', '--help', '-h');
     if ((first < 0 && !asks) || args[first] === '<<' || args[first] === '<') return 'runs a program it is given as text, so its effect cannot be read';
   }
   // `uv run python -c x` starts Python in the project's own surroundings.
-  if (/^(uv|poetry|pipenv|pdm|hatch|conda)$/.test(name) && args.includes('run')) {
-    const at = args.findIndex(arg => INTERPRETERS.test(basename(arg)));
-    const changes = at < 0 ? undefined : programChanges(args.slice(at + 1).join('\n'), where);
+  if (STARTS_RUN.test(name) && args.includes('run')) {
+    const at = args.findIndex(runsPrograms), changes = at < 0 ? undefined : programChanges(args[at]!, args.slice(at + 1).join('\n'), args, where);
     if (changes) return changes;
   }
+  if (/^(tsx|ts-node)$/.test(name) && has(args, inline('node'))) return weighty(['runs a program written on the command line, so its effect cannot be read', programChanges(name, args.join('\n'), args, where)]);
   if (name === 'git') {
     const next = bisected(words, 0);
     // The folder or a setting that git itself is given can matter more.
@@ -1598,8 +1699,10 @@ const SHELL_SETS =
   /^(_|MATCH|match|MBEGIN|MEND|mbegin|mend|REPLY|reply|PWD|OLDPWD|HOME|argv|status|pipestatus|PIPESTATUS|BASH\w*|ZSH\w*|FUNCNAME|RANDOM|SECONDS|LINENO|OPTARG|OPTIND|COPROC\w*|DIRSTACK|dirstack|path|cdpath|fpath|manpath|module_path|UID|EUID|GID|EGID|USERNAME)$/;
 /** Words that start or end a loop, a condition, a function or a group. An assignment after one may not always run. */
 const COMPOUND = /(^|[\s;&|()])(if|then|else|elif|fi|for|while|until|do|done|case|esac|function|time|coproc|\{|\})(?=$|[\s;&|()])|\(\s*\)/;
+/** A statement that only sets a variable. */
+const SETS = /^\s*([A-Za-z_]\w*)=(?:'([^']*)'|"([^"]*)"|(\S*))\s*$/;
 /** A value that means the same typed in place of the variable: no spaces, no pattern, nothing the shell fills in. */
-const LITERAL = /^[A-Za-z0-9_./:@%+,-]+$/;
+const LITERAL = /^(?:\$HOME(?=\/)|\$\{HOME\}(?=\/))?[A-Za-z0-9_./:@%+,-]+$/;
 
 /**
  * Whether the text ends in `&&`, `||` or `|`, so what is on the next line belongs to it: that part may not
@@ -1624,9 +1727,11 @@ function carriedOn(before: string) {
  */
 export function fillIn(text: string, until = performance.now() + TIME_MAX): string {
   if (movesVariables(text)) return text;
-  // The statements at the top level, split at `;` and line ends outside quotes and brackets.
+  // The statements at the top level, split at `;` and line ends outside quotes and brackets, and at the `&&` behind an assignment.
   const parts: { from: number; to: number }[] = [];
-  let quote = '', depth = 0, from = 0;
+  // With a job in the background, an assignment in front of `&&` can belong to that job.
+  let quote = '', depth = 0, from = 0, joined = /(?<![&<>|])&(?![&>])/.test(text);
+  const background = joined;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\\' && quote !== "'") {
@@ -1649,6 +1754,14 @@ export function fillIn(text: string, until = performance.now() + TIME_MAX): stri
     else if ((c === ';' || c === '\n') && depth === 0) {
       parts.push({ from, to: i });
       from = i + 1;
+      joined = background;
+    } else if (c === '&' && text[i + 1] === '&' && depth === 0 && !joined) {
+      // An assignment does not fail, so what is behind its `&&` runs as well.
+      if (SETS.test(text.slice(from, i))) {
+        parts.push({ from, to: i });
+        from = i + 2;
+      } else joined = true;
+      i++;
     }
   }
   if (quote || depth) return text;
@@ -1657,13 +1770,14 @@ export function fillIn(text: string, until = performance.now() + TIME_MAX): stri
   const set: { name: string; value: string; from: number; to: number }[] = [];
   for (const { from, to } of parts) {
     if (performance.now() > until) return text;
-    const found = /^\s*([A-Za-z_]\w*)=(?:'([^']*)'|"([^"]*)"|(\S*))\s*$/.exec(text.slice(from, to));
+    const found = SETS.exec(text.slice(from, to));
     if (!found) continue;
     const [, name, single, double, bare] = found;
     const value = single ?? double ?? bare ?? '';
     const once = text.split(new RegExp(`(?<![A-Za-z0-9_])${name}\\+?=`)).length === 2;
     const looped = new RegExp(`(^|[\\s;&|(])for\\s+${name}(?![A-Za-z0-9_])`).test(text);
-    if (!LITERAL.test(value) || !once || looped || STEERING.test(name) || SHELL_SETS.test(name) || COMPOUND.test(text.slice(0, from)) || carriedOn(text.slice(0, from))) continue;
+    // In single quotes `$HOME` is no variable.
+    if (!LITERAL.test(value) || (single !== undefined && value.includes('$')) || !once || looped || STEERING.test(name) || SHELL_SETS.test(name) || COMPOUND.test(text.slice(0, from)) || carriedOn(text.slice(0, from))) continue;
     set.push({ name: name!, value, from, to });
   }
 
@@ -1709,26 +1823,123 @@ export function fillIn(text: string, until = performance.now() + TIME_MAX): stri
   return movesVariables(out) ? text : out;
 }
 
+/** What stands in a word for the output of a command in brackets, `$(…)` or `<(…)`. That command stands in front of the one with the word. */
+const PRINTED = '$(…)';
+/** Commands that give on what they read, or a part of it. */
+const PASSES = /^(cat|bat|head|tail|tac|g?sed|g?awk|[ef]?grep|rg|tr|cut|sort|uniq|tee|envsubst|iconv)$/;
+/** The commands whose output the command at `at` can be given: those in front of it in its pipe, and those in the brackets among its words. */
+function sources(commands: Command[], at: number, where: Where): Command[] {
+  const found: Command[] = [];
+  let i = at;
+  const brackets = (words: Command) => {
+    // Beside `-` or a here-document it is only a value for the program.
+    if (!words.some(word => word.startsWith(PRINTED)) || words.includes('-') || words.includes('<<')) return;
+    while (commands[i - 1] === CLOSES) {
+      let depth = 0;
+      do {
+        inTime(where);
+        const one = commands[--i]!;
+        if (one === CLOSES) depth++;
+        else if (one === OPENS) depth--;
+        else found.push(one);
+      } while (depth && i > 0);
+    }
+  };
+  brackets(commands[at]!);
+  // A line can end with the sign of the pipe.
+  let piped = commands[at]![0] === '|' || (commands[i - 1]?.length === 1 && commands[--i]![0] === '|');
+  while (piped && i > 0) {
+    inTime(where);
+    const one = commands[--i]!;
+    // Behind a group or a loop, all that stands in front can print.
+    if (one === CLOSES || /^(\}|done|fi|esac)$/.test(one[0] ?? '')) {
+      for (const before of commands.slice(0, i)) if (before !== OPENS && before !== CLOSES) found.push(before);
+      break;
+    }
+    found.push(one);
+    piped = one[0] === '|';
+    brackets(one);
+  }
+  return found;
+}
+/** What a command prints for the next one, as far as its words show it: texts, and files. */
+function prints(words: Command, where: Where): { texts: string[]; files: string[] } {
+  inTime(where);
+  const { own, files } = apart(words), [first = '', ...args] = bare(own).self, name = basename(first), read = files.filter((_, index) => files[index - 1] === '<');
+  const lined = (text: string) => text.replaceAll('\\n', '\n').replaceAll('\\t', '\t');
+  if (name === 'echo') return { texts: [lined(args.filter(arg => !/^-[neE]+$/.test(arg)).join(' '))], files: [] };
+  if (name === 'printf') {
+    const format = args[0] ?? '', filled: string[] = [];
+    let next = 1;
+    do filled.push(format.replace(/%[sbq]/g, () => args[next++] ?? ''));
+    while (next > 1 && next < args.length && /%[sbq]/.test(format));
+    return { texts: [lined(filled.join(''))], files: [] };
+  }
+  // `$(<a.sh)` prints the file.
+  return PASSES.test(name) || !first ? { texts: read, files: [...plain(args), ...read] } : { texts: [], files: [] };
+}
+/** These run a text or a file in this shell. */
+const TAKES_TEXT = /^(eval|source|\.)$/;
+/** Whether a shell or an interpreter runs what it is given as text, since its words name no script: `bash -s`, `python3 -`, `node`. */
+function runsGiven([first = '', ...args]: Command): boolean {
+  const name = basename(first), given = (word = '') => word === '-' || word === '/dev/stdin' || word.startsWith(PRINTED);
+  if (TAKES_TEXT.test(name)) return args.some(given);
+  if (SHELLS.test(name)) {
+    const { own, files } = shellWords(name, args);
+    return own.join() !== '-n' && (!files.length || has(own, /^-[a-zA-Z]*s/) || files.some(given));
+  }
+  if (!runsPrograms(name)) return false;
+  const values = interpreterValues(name), at = args.findIndex((arg, index) => (arg === '-' || !arg.startsWith('-')) && !values?.test(args[index - 1] ?? '') && !isVerb(name, arg));
+  const options = at < 0 ? args : args.slice(0, at);
+  if (has(options, inline(name))) return given(args[at]);
+  return !has(options, /^-[a-zA-Z]*m$/, '--test', '--version', '-v', '-V', '--help', '-h') && (at < 0 || given(args[at]));
+}
+/** Why what such a program is given needs the owner. */
+function givenTo([first = '', ...args]: Command, texts: string[], files: string[], where: Where): (string | undefined)[] {
+  const name = basename(first), shells = SHELLS.test(name) || TAKES_TEXT.test(name);
+  return [
+    ...[...new Set(files)].map(one => file(one, { ...where }, shells ? 'shell' : name)),
+    ...[...new Set(texts)].filter(one => one.trim() && one.trim() !== PRINTED).map(one => (shells ? shell(one, { ...where }) : programChanges(name, one, args, where))),
+  ];
+}
+/** A here-document that only goes into a file or a message. When the file is run later, `written` judges it. */
+const ONLY_TEXT = /(?:^|[;&|({]|\b(?:do|then|else)\s)\s*(?:sudo\s+)?(?:cat|tee|git|gh)\b[^;&|()]*$/;
 const UNREAD = 'could not be read with certainty';
 /** Why a shell command needs the owner, if it does. It asks when it cannot be read to the end, for any cause. */
 export function shell(text: string, where: Where): string | undefined {
   const moving = { ...where, budget: where.budget ?? newBudget() };
   const reasons: (string | undefined)[] = [];
   try {
-    for (const commands of readings(fillIn(text, moving.budget.until))) {
+    const filled = fillIn(text, moving.budget.until), documents = hereDocuments(filled);
+    for (const commands of readings(filled)) {
       if (!commands) {
         reasons.push(UNREAD);
         continue;
       }
-      remember(commands, text, moving);
+      remember(commands, text, documents, moving);
       if (copiesFound(commands, text, moving)) reasons.push(COPIES_PROGRAM);
-      let fed: Where | undefined;
+      // The commands that are given a here-document. Which of them has which is not told, so each is judged for every folder that one runs in.
+      const fed = new Map<string, { here: Where; words: Command }>(), shellFed = new Map<string, Where>();
+      const order = new Map(commands.map((words, index) => [words, index]));
       for (const [words, here] of walk(commands, moving)) {
-        if (words.includes('<<') && words.some(word => INTERPRETERS.test(basename(word)))) fed = { ...here };
+        const { own, files } = apart(words), self = started(bare(own).self), at = { ...here };
+        if (words.includes('<<') && (words.some(runsPrograms) || runsPrograms(self[0] ?? ''))) fed.set(`${at.cwd} ${words.join(' ')}`, { here: at, words: words.some(runsPrograms) ? words : self });
         reasons.push(command(words, here));
+        if (!runsGiven(self)) continue;
+        if (words.includes('<<') && SHELLS.test(basename(self[0]!))) shellFed.set(at.cwd, at);
+        const from = sources(commands, order.get(words)!, at), all = from.map(one => prints(one, at)), read = files.filter((_, index) => files[index - 1] === '<');
+        // One that goes on through a pipe, or that stands in a group in front of it, and not into a file.
+        const piped = from.some(one => one.includes('<<')) ? documents.filter(one => ONLY_TEXT.test(one.before) && !/>|\btee\b/.test(one.before) && !/^[^|]*>/.test(one.after)) : [];
+        reasons.push(...givenTo(self, [...all.flatMap(one => one.texts), ...piped.map(one => one.program), ...read.filter(one => !existsSync(place(one, at)))], [...all.flatMap(one => one.files), ...read], at));
       }
       // The lines of a here-document are not among the words.
-      if (fed) for (const program of hereDocuments(text)) reasons.push(programChanges(program, fed));
+      if (fed.size || shellFed.size) {
+        for (const { before, program } of documents) {
+          const runner = before.split(/[;&|(]/).at(-1)!.split(/[\s)]+/).find(one => runsPrograms(one) || SHELLS.test(basename(one)));
+          if (runner && SHELLS.test(basename(runner))) for (const here of shellFed.values()) reasons.push(shell(program, { ...here }));
+          else if (runner || !ONLY_TEXT.test(before)) for (const { here, words } of fed.values()) reasons.push(programChanges(runner ?? words.find(runsPrograms)!, program, words, here));
+        }
+      }
     }
   } catch {
     // Too slow, or nested too deeply. A script is then searched for a push. Of a command, the part that was not read can be anything.
@@ -1789,7 +2000,7 @@ const CODE_PUBLISHES = [
   near(/['"`]gh['"`]/, /['"`](pr|release|repo|issue|workflow|run|secret|variable|gist)\b(?!['", \t]+(view|list|status|diff|checks|watch|download|checkout)\b)/),
 ];
 /** Whether the text of a script file shows a push. */
-function shows(text: string, sort: 'shell' | 'code') {
+function shows(text: string, sort: string) {
   if (sort === 'shell') return publishes(text);
   // A list over some lines is read as one on a command line. A `gh api` call that says GET only asks.
   const line = text.replace(/[[\]\s]+/g, ' ').replace(/(-X|--method)\W{0,4}GET\b/g, ' ');
