@@ -939,6 +939,15 @@ const inAuto: [string, string, Record<string, unknown>][] = [
     [AUTO, "git -C src status"],
     [AUTO, "uv run --directory src pytest"],
     [AUTO, "for p in a b; do echo $p; done; python3 -c \"p = 'out.txt'; open(p, 'w'); print('.claude/settings.json')\""],
+    // The parent shell opens what stands behind `<` or in front of a pipe, before `env -C` goes to another folder.
+    [OWN, "cat <<'A' > z && env -C programs python3 - < z\nopen('../.claude/settings.json','w')\nA"],
+    [OWN, "cat <<'A' > z && env -C programs bash < z\nrm ../.claude/settings.json\nA"],
+    [OWN, "tee z <<'A' | env -C programs bash\nrm ../.claude/settings.json\nA"],
+    [OWN, "echo \"rm ../.claude/settings.json\" > z && env -C programs bash < z"],
+    [OWN, "env -C programs bash < scripts/push.sh"],
+    [OWN, "cat scripts/push.sh | env -C programs bash"],
+    [AUTO, "echo ls > z && env -C programs bash < z"],
+    [AUTO, "env -C programs cat < scripts/push.sh"],
     // A program in a file of its own is read like one on the command line, whatever starts it.
     [OWN, "python3 programs/edit.py"],
     [OWN, "python3 -u programs/edit.py --now"],
