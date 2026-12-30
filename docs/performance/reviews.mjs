@@ -15,7 +15,11 @@ function reviewFixture(dirs) {
   const header = file.slice(0,start);
   const setup = file.slice(start,end).replace('find, wait: 1','find')
     .replace('const [first, second, third]', 'const [_, second, third]')
-    .replace('{ lend, projectsOf:', '{ lend: local.lend, projectsOf:');
+    .replace('{ lend, ', '{ lend: local.lend, ')
+    // Both revisions use this fixture. Older engines ask for a single project.
+    .replace('lend: local.lend, projectsOf:', `lend: local.lend,
+      projectOf: async id => integration.reviewProject ? integration.reviewProject(id) : (await integration.projectsOf(id))[0],
+      projectsOf:`);
   assert(setup.includes('lend: local.lend') && !setup.includes('wait: 1') && setup.includes('await duringLookup?.(branch)'));
   return header + 'export async function fixture(local, first){\n' + setup + `
     return {
