@@ -215,7 +215,7 @@ export class SweFactory implements FactoryIntegration {
       data: this.#data,
       reviews: this.#reviews,
       commit: (externalId, verdicts) => engine.approved(externalId, verdicts),
-      facts: mergeFacts,
+      facts: (source, number, confirming) => mergeFacts(source, number, undefined, confirming),
       owner: ownerLogin,
       second: async (sourceId, pullRequestId, commitId) => {
         const second = await this.#second.now(sourceId, pullRequestId, commitId);

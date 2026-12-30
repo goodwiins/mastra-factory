@@ -17,16 +17,18 @@ const fullPage = Array(100).fill({ user: { login: 'someone' }, state: 'COMMENTED
 type Scenario = {
   pages?: unknown[]; flows?: object[]; draft?: boolean; jobs?: object[]; statuses?: object[];
   missing?: 'checks' | 'statuses' | 'workflows'; files?: object[]; moved?: object[];
+  duringRead?: object;
 };
 
 async function check(label: string, expected: string, scenario: Scenario) {
   const { pages = [[]], flows = [success], draft = false, missing, jobs = [success], statuses = [], files = [{ filename: 'src/app.ts' }], moved } = scenario;
   const page = (key: string, values: object[]) => ({ total_count: values.length, [key]: values });
+  let readFiles = false;
   const facts = await mergeFacts('made-up/sample', '7', async (_, path) => {
     const { pathname, searchParams } = new URL(path, 'https://example.invalid/');
     switch (pathname) {
-      case '/pulls/7': return { ...request, changed_files: files.length, draft };
-      case '/pulls/7/files': return files;
+      case '/pulls/7': return { ...request, changed_files: files.length, draft, ...(readFiles && scenario.duringRead) };
+      case '/pulls/7/files': readFiles = true; return files;
       case '/pulls/7/reviews': return pages[Number(searchParams.get('page')) - 1];
       case `/commits/${sha}/check-runs`: return missing === 'checks' ? { total_count: 0 } : page('check_runs', jobs);
       case `/commits/${sha}/status`: return missing === 'statuses' ? { total_count: 0 } : page('statuses', statuses);
@@ -35,7 +37,12 @@ async function check(label: string, expected: string, scenario: Scenario) {
       case `/compare/${'b'.repeat(40)}...main`: return { files: moved };
       default: throw new Error(`Unexpected read: ${path}`);
     }
-  });
+  }, !!scenario.duringRead);
+  if (expected === 'incomplete') {
+    assert.equal(facts, undefined, label);
+    console.log('PASS', label);
+    return;
+  }
   assert.ok(facts);
   const answer = decide(facts, sha, 'owner');
   if (answer.act !== expected) {
@@ -47,6 +54,11 @@ async function check(label: string, expected: string, scenario: Scenario) {
 }
 
 await check('empty review list', 'merge', {});
+await check('confirm an unchanged draft after reading the files', 'ready', { draft: true, duringRead: {} });
+await check('a hold while reading the files still counts', 'owner', { duringRead: { labels: [{ name: 'hold' }] } });
+await check('a changed draft head invalidates earlier checks', 'incomplete', { draft: true, duringRead: { head: { repo, sha: 'c'.repeat(40) } } });
+await check('a change to main invalidates earlier comparisons', 'incomplete', { duringRead: { base: { ...request.base, sha: 'd'.repeat(40) } } });
+await check('missing draft state cannot authorize a merge', 'incomplete', { duringRead: { draft: undefined } });
 await check('first review page missing', 'wait', { pages: [null] });
 await check('last review page missing on a draft', 'wait', { pages: [fullPage, null], draft: true });
 await check('invalid page shape', 'wait', { pages: [{}] });

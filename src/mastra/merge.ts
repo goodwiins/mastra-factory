@@ -43,7 +43,7 @@ export type MergeOptions = {
   reviews: Pick<LocalReviews, 'approved' | 'verdicts'>;
   /** The commit that the reviewer approved, when its card waits in Review and nobody works on it. */
   commit: (externalId: string, verdicts: Verdict[]) => Promise<string | undefined>;
-  facts: (sourceId: string, number: string) => Promise<MergeFacts | undefined>;
+  facts: (sourceId: string, number: string, confirming?: boolean) => Promise<MergeFacts | undefined>;
   owner: () => Promise<string>;
   /** What the second reviewer says about this commit. It does not wait for a review that still runs. */
   second: (sourceId: string, number: string, commit: string) => Promise<Second>;
@@ -219,7 +219,7 @@ export class Merger {
           // A matching head alone cannot detect a new hold, review or check. Ready
           // has no head condition at all. Never change actions mid-round.
           if (mode === 'on') {
-            const latest = await read(sourceId, pullRequestId);
+            const latest = await read(sourceId, pullRequestId, true);
             if (!current()) return;
             if (!latest?.open || latest.repositoryId !== facts.repositoryId) {
               this.#say(name, 'waits: Could not confirm the same open pull request on GitHub.');
