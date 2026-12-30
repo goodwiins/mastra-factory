@@ -231,20 +231,36 @@ const GH_LETTERS: Record<string, string> = {
 /** More options that take the next word. Two of them stand alone in one command. */
 const GH_TEXT = /^--(notes|notes-file|notes-start-tag|discussion-category|target|tag|comment|template|color|category|field|raw-field|ref|job|env|env-file|repos|app)$/;
 const GH_STANDS: Record<string, string> = { 'pr review': '--comment', 'repo edit': '--template' };
+/** For the preview, read `gh -R a/b pr create` and `gh pr -R a/b create` like `gh pr create -R a/b`. */
+function commandFirst(words: string[]) {
+  const at = words[0]?.startsWith('-') ? 0 : 1, flag = words[at] ?? '';
+  const count = /^(?:-R|--repo)$/.test(flag) ? 2 : /^(?:-R.|--repo=.)/.test(flag) ? 1 : 0;
+  if (!count) return words;
+  const kind = words[at === 0 ? count : 0], verb = words[count + 1];
+  if (!kind || !FOLDER_KINDS.test(kind) || !verb || verb.startsWith('-')) return words;
+  return [kind, verb, ...words.slice(at, at + count), ...words.slice(count + 2)];
+}
 /**
  * Which words of a `gh` command are the value of the option in front of them, and what is tied to a `-R`: `-Ra/b`, `-dRa/b`. The letters of a
  * command that is not in `GH_LETTERS` are not known, so there only a `-R` in front counts, and of one behind other letters it is not clear what it is.
  */
-function readOptions(rest: string[]): { isValue: boolean[]; tied?: string } {
+function readOptions(rest: string[]): { isValue: boolean[]; tied?: string; isDraft: boolean } {
   const command = `${rest[0]} ${rest[1]}`, alone = GH_LETTERS[command], isValue: boolean[] = [];
-  let next = false, tied: string | undefined;
+  let next = false, tied: string | undefined, isDraft = false, ended = false;
   for (const word of rest) {
-    isValue.push(next);
+    isValue.push(next || ended);
+    if (ended) continue;
+    if (!next && word === '--') {
+      ended = true;
+      continue;
+    }
     // A text such as `- Removed a/b` is no option.
     if (next || !/^--?[a-zA-Z]/.test(word)) {
       next = false;
       continue;
     }
+    // Only flags set the draft state. As in gh, the last explicit boolean wins.
+    if (command === 'pr create' && /^(?:--draft(?:=|$)|-[efw]*d)/.test(word)) isDraft = !/^(?:--draft|-[efw]*d)=(?:false|f|0)$/i.test(word);
     if (word.startsWith('--')) {
       next = (GH_VALUE.test(word) || GH_TEXT.test(word)) && GH_STANDS[command] !== word;
       continue;
@@ -253,7 +269,7 @@ function readOptions(rest: string[]): { isValue: boolean[]; tied?: string } {
     next = at >= 0 && at === letters.length - 1;
     if (letters[at] === 'R' && word !== '-R') tied ??= alone === undefined && at > 0 ? '' : letters.slice(at + 1).join('').replace(/^=/, '');
   }
-  return { isValue, tied };
+  return { isValue, tied, isDraft };
 }
 /**
  * The repository that a `gh` command names as the thing it works on: `gh repo delete a/b`, `gh pr merge https://github.com/a/b/pull/5`. It is
@@ -310,10 +326,10 @@ async function folderRepository(folder: string, github: (url: string) => string 
   return remotes.length > 1 && rank(remotes[0]!) === rank(remotes[1]!) ? undefined : remotes.length ? address(remotes[0]!) : undefined;
 }
 async function github(command: string, args: string[], folder: string, where: Where, options: Options): Promise<Outgoing> {
-  const rest = apart(args).own;
+  const original = apart(args).own, rest = commandFirst(original);
   // `gh pr new` is `gh pr create`.
   if (rest[1] === 'new') rest[1] = 'create';
-  const { isValue, tied } = readOptions(rest);
+  const { isValue, tied, isDraft } = readOptions(rest);
   const value = (...flags: string[]) => {
     for (let i = 0; i < rest.length; i++) {
       if (isValue[i]) continue;
@@ -332,7 +348,7 @@ async function github(command: string, args: string[], folder: string, where: Wh
   const facts = [name ? (await aboutRepository(name, options)).words : ''];
   let inFile: string | undefined, routine: Outgoing['routine'];
   if (rest[0] === 'pr' && rest[1] === 'create') {
-    facts.push(rest.some((word, index) => !isValue[index] && /^(--draft(=true)?$|-[efw]*d)/.test(word)) ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
+    facts.push(isDraft ? 'It opens a DRAFT pull request.' : 'It opens a pull request that is NOT a draft.');
     // `--body "$(cat file)"` hides the text as well.
     const file = value('--body-file', '-F') ?? /--body[= ]\s*"?\$\(\s*cat\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`<)]+))\s*\)/.exec(command)?.slice(1).find(Boolean);
     if (file && file !== '-') {
@@ -346,7 +362,8 @@ async function github(command: string, args: string[], folder: string, where: Wh
       } catch {}
       facts.push(text);
     }
-    const plain = draft(rest, file, inFile);
+    // Only the original, plain form of the command can use a standing answer.
+    const plain = original === rest ? draft(rest, file, inFile) : undefined;
     if (KEYS.test(`${command}\n${inFile ?? ''}`)) facts.push('LOOK FIRST: something in its text looks like a KEY or PASSWORD.');
     else if (plain && name && CARD_BRANCH.test(plain.head ?? (await git(folder, ['symbolic-ref', '-q', '--short', 'HEAD']).catch(() => '')).trim())) routine = { kind: 'draft', repository: name };
   }

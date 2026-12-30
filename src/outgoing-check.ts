@@ -79,6 +79,15 @@ git('remote', 'set-url', 'origin', join(root, 'gone')); await row('git push orig
 git('remote', 'set-url', 'origin', 'https://github.com/made-up/repo.git');
 const own = { github: undefined }, create = 'gh pr create --draft --title x --body y';
 await row(create, [/made-up\/repo, PUBLIC/], [], own);
+// The repository option belongs to the command wherever gh accepts it.
+for (const start of ['-R other/private pr create', '--repo other/private pr create', '--repo=other/private pr new', '-Rother/private pr create', 'pr -R other/private create']) {
+  await row(`gh ${start} --draft -t Preview -b Notes`, [/other\/private, private/, /DRAFT/], [/PUBLIC/], own);
+}
+await row('gh -R other/private pr create --title Preview --body "-docs"', [/other\/private, private/, /NOT a draft/], [/DRAFT/], own);
+await row('gh pr create --title Preview --body "-docs"', [/NOT a draft/], [/DRAFT/], own);
+await row('gh pr create --draft -d=false -t Preview -b Notes', [/NOT a draft/], [/DRAFT/], own);
+await row('gh pr create -d=false --draft=true -t Preview -b Notes', [/DRAFT/], [/NOT a draft/], own);
+await row('gh -R other/private pr comment https://github.com/made-up/repo/pull/5 -b Notes', [], [/Repository:/], own);
 git('remote', 'add', 'other', 'https://github.com/other/private.git'); await row(create, [/made-up\/repo, PUBLIC/], [], own);
 git('remote', 'rename', 'other', 'upstream'); await row(create, [/other\/private, private/], [/PUBLIC/], own); await row('gh pr merge 5', [/other\/private, private/], [/PUBLIC/], own);
 await row('gh pr merge 5 -R made-up/repo', [/made-up\/repo, PUBLIC/], [], own); await row('gh pr merge https://github.com/made-up/repo/pull/5', [/made-up\/repo, PUBLIC/], [], own);

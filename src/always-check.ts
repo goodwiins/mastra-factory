@@ -28,6 +28,11 @@ const row = async (command: string, want: string | undefined, look = false) => {
   if (is !== want || warns !== look) failed++, console.log('FAIL', command.slice(0, 200), '=>', is, warns, got === 'alone' ? got : got.facts.slice(0, 300));
 };
 const push = 'push made-up/repo', draft = 'draft made-up/repo', D = 'gh pr create --draft --base main --head factory/linear-card-1 --title x';
+// Option-looking text is still the title or body. Improving a preview must not broaden the standing answer.
+await row('gh pr create --draft --title -Rother/repo --body y', draft);
+await row('gh pr create --draft --title x --body -Rother/repo', draft);
+await row('gh pr create --title x --body -docs', undefined);
+await row('gh -R other/repo pr create --draft -t x -b y', undefined);
 await Promise.all([
   ...['git push -u origin factory/linear-card-1', 'git push', 'git push origin HEAD', 'git push origin factory/linear-card-1:factory/linear-card-1', 'git push origin factory/linear-card-1 2>&1 | tail -5', `cd ${path} && git push -u origin factory/linear-card-1`, `git -C ${path} push origin factory/linear-card-1`, 'git push && echo done', 'git push 2>/dev/null', 'B=factory/linear-card-1; git push origin $B'].map(command => row(command, push)),
   ...['git push --force origin factory/linear-card-1', 'git push --force-with-lease', 'git push origin +factory/linear-card-1', 'git push origin :factory/linear-card-1', 'git push origin --delete factory/linear-card-1', 'git push origin main', 'git push origin factory/linear-card-1:main', 'git push origin factory/linear-card-1:develop', 'git push origin main:factory/linear-card-1', 'git push origin factory/linear-card-1:factory/linear-card-2', 'git push --tags', 'git push --all', 'git push origin factory/linear-card-1 main', `git push ${join(root, 'elsewhere')} factory/linear-card-1`,

@@ -320,25 +320,3 @@ export function joined(program: string, text: string): boolean {
   }
   return false;
 }
-
-/** A here-document in a command: its lines, and what stands in front of it and behind it on the line that starts it. */
-export interface HereDocument {
-  before: string;
-  after: string;
-  program: string;
-}
-export function hereDocuments(text: string): HereDocument[] {
-  const found: HereDocument[] = [], lines = text.split('\n');
-  for (let at = 0; at < lines.length; at++) {
-    const line = lines[at]!;
-    for (const one of line.matchAll(/(?<!<)<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([\w.-]+))/g)) {
-      const end = one[2] ?? one[3] ?? one[4]!, from = at + 1;
-      let to = from;
-      while (to < lines.length && (one[1] ? lines[to]!.replace(/^\t+/, '') : lines[to]) !== end) to++;
-      const behind = one.index + one[0].length;
-      found.push({ before: line.slice(Math.max(0, one.index - 400), one.index), after: line.slice(behind, behind + 400), program: lines.slice(from, to).join('\n') });
-      at = to;
-    }
-  }
-  return found;
-}

@@ -5,10 +5,11 @@
  * When it cannot tell, it asks. It reads the command line, and a script file that the command runs: a shell
  * script as commands, other code only for a push or a change on GitHub. What that code does beyond that is not seen.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { type HereDocument, hereDocuments, joined, languageOf, writes } from './programs.js';
+import { parse as parseYaml } from 'yaml';
+import { joined, languageOf, writes } from './programs.js';
 
 export type Where = {
   /** The folder the call runs in. */
@@ -25,6 +26,8 @@ export type Where = {
   scripts?: string[];
   /** What this tool call may still cost to read, and what it writes. Set by this file only. */
   budget?: Budget;
+  /** A launcher can change the child's working directories without changing the shell's. */
+  childFolders?: Set<string>;
   /** Where the text being read was before `cwd`: the last folder, and those that `pushd` keeps. Set by this file only. */
   been?: { last?: string; stack: string[] };
   /** Set where auto mode reviews every call as well. */
@@ -315,12 +318,13 @@ function go(name: string, args: string[], where: Where) {
   // `popd` goes back to the folder that `pushd` kept last, and a bare `pushd` changes places with it. With a word behind it, `popd` does not move.
   if (name === 'popd' && (to !== undefined || !stack.length)) return;
   const back = name !== 'cd' && to === undefined, kept = back ? stack.slice(0, -1) : stack;
-  where.budget!.folders.add(where.cwd);
+  workingFolders(where).add(where.cwd);
   where.been = { last: where.cwd, stack: name === 'pushd' ? [...kept, where.cwd] : kept };
   where.cwd = (back ? stack.at(-1) : to === '-' ? last : undefined) ?? (!to || /[$`]/.test(to) ? '/' : place(to, where));
 }
 /** Every folder that a command may run in. It is not always the one that `go` arrives at. */
-const mayBeIn = (where: Where) => [...new Set([where.cwd, ...where.budget!.folders])];
+const workingFolders = (where: Where) => where.childFolders ?? where.budget!.folders;
+const mayBeIn = (where: Where) => [...new Set([where.cwd, ...workingFolders(where)])];
 
 /** Programs that only show what is in a file. `sed` joins them when its script only prints. */
 const PLAIN = /^(cat|head|tail|ls|grep|egrep|fgrep|rg|wc|diff|stat|file)$/;
@@ -573,6 +577,8 @@ function writing(word: string, where: Where) {
 
 /** A simple command is a list of words. `<`, `>`, `>>` and `<<` stay as words of their own, and `|` comes first after a pipe. */
 type Command = string[];
+/** The body and the text to either side of its redirect on the opening line. */
+type HereDocument = { before: string; after: string; program: string };
 /** They stand among the commands where a part in `( )`, `$( )` or backticks starts and ends. */
 const OPENS: Command = ['('], CLOSES: Command = [')'];
 
@@ -588,7 +594,7 @@ export const unambiguous = (text: string) => readings(text).length === 1;
  * takes it for what it most likely means there, and the second for what it means everywhere else. Whoever judges a text judges both, so a wrong
  * guess hides nothing.
  */
-function readings(text: string, first = true): (Command[] | undefined)[] {
+function readings(text: string, documents?: Map<Command, HereDocument[]>, first = true): (Command[] | undefined)[] {
   const commands: Command[] = [];
   /** How many `case` are open. */
   let cases = 0, unsure = false;
@@ -600,7 +606,7 @@ function readings(text: string, first = true): (Command[] | undefined)[] {
     const outside = cases;
     let words: Command = [];
     let word: string | undefined;
-    const waiting: { end: string; filled: boolean }[] = [];
+    const waiting: { end: string; filled: boolean; words: Command; start: number; after: number }[] = [];
     const endWord = () => {
       // A sign in quotes is a word like any other. The backslash keeps the two apart.
       if (word !== undefined) words.push(/^(<<?|>>?)$/.test(word) ? `\\${word}` : word);
@@ -664,11 +670,12 @@ function readings(text: string, first = true): (Command[] | undefined)[] {
         if (word !== undefined && /^\d+$/.test(word)) word = undefined;
         endWord();
         if (c === '<' && next === '<' && text[i + 2] !== '<') {
+          const start = i;
           i += text[i + 2] === '-' ? 2 : 1;
           const name = /^[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|(\\?[^\s;&|<>()'"`]+))/.exec(text.slice(i + 1));
           if (!name) return undefined;
           // The shell fills in `$( )` in the lines only when the end word is written without quotes.
-          waiting.push({ end: name[1] ?? name[2] ?? name[3].replace('\\', ''), filled: name[3] !== undefined && !name[3].includes('\\') });
+          waiting.push({ end: name[1] ?? name[2] ?? name[3].replace('\\', ''), filled: name[3] !== undefined && !name[3].includes('\\'), words, start, after: i + 1 + name[0].length });
           words.push('<<');
           i += name[0].length;
         } else if (c === '<') {
@@ -698,7 +705,7 @@ function readings(text: string, first = true): (Command[] | undefined)[] {
       } else if (c === '\n' && waiting.length) {
         endCommand();
         // The lines of a here-document are text, not commands.
-        for (const { end, filled } of waiting.splice(0)) {
+        for (const { end, filled, words: owner, start, after } of waiting.splice(0)) {
           const first = i + 1;
           let from = first, to = first;
           for (;; from = to + 1) {
@@ -708,6 +715,16 @@ function readings(text: string, first = true): (Command[] | undefined)[] {
             if (to === text.length) return undefined;
           }
           if (filled && /`|\$\(/.test(text.slice(first, from))) return undefined;
+          // Keep the actual command object. Identical interpreter calls can run in different folders.
+          if (documents) {
+            const bodies = documents.get(owner) ?? [];
+            bodies.push({
+              before: text.slice(Math.max(0, start - 400), start).split('\n').at(-1)!,
+              after: text.slice(after, after + 400).split('\n')[0]!,
+              program: text.slice(first, from - 1),
+            });
+            documents.set(owner, bodies);
+          }
           i = to;
         }
         i--;
@@ -733,7 +750,7 @@ function readings(text: string, first = true): (Command[] | undefined)[] {
     return i;
   };
   const whole = read(0) === undefined ? undefined : commands;
-  return unsure ? [whole, ...readings(text, false)] : [whole];
+  return unsure ? [whole, ...readings(text, documents, false)] : [whole];
 }
 
 /**
@@ -960,12 +977,126 @@ function fetched(name: string, args: string[], where: Where): string | undefined
   return `${fetches} unless the project already has ${program.slice(0, 40)}`;
 }
 
+/** Only a complete, readable package file can tell us what a script does. */
+function readPackage(file: string): { name?: string; scripts?: Record<string, unknown>; workspaces?: unknown } | undefined {
+  const found = contents(file);
+  if (!found?.text || found.size > LOOK_MAX) return undefined;
+  try {
+    const value = JSON.parse(found.text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** npm declares its members in package.json. pnpm keeps them in a separate file. */
+function workspacePatterns(manager: string, root: string): unknown {
+  if (manager === 'pnpm') {
+    const file = join(root, 'pnpm-workspace.yaml');
+    if (!within(real(file), [root])) return undefined;
+    const found = contents(file);
+    if (!found?.text || found.size > 64 * 1024) return undefined;
+    try {
+      return parseYaml(found.text, { maxAliasCount: 0, logLevel: 'error' })?.packages;
+    } catch {
+      return undefined;
+    }
+  }
+  const workspaces = readPackage(join(root, 'package.json'))?.workspaces;
+  return workspaces && typeof workspaces === 'object' && 'packages' in workspaces ? workspaces.packages : workspaces;
+}
+
+/** Match exact workspace names and paths. If the selection is uncertain, keep the root as a possibility. */
+function selectedWorkspaces(manager: string, root: string, selectors: string[], where: Where): string[] | undefined {
+  const patterns = workspacePatterns(manager, root);
+  if (!Array.isArray(patterns) || !patterns.length) return undefined;
+  const found = new Set<string>(), matched = new Set<string>();
+  const paths = selectors.map(word => manager === 'pnpm' && !word.startsWith('./') ? undefined : place(word, { ...where, cwd: root }));
+  let remaining = 256;
+  const visit = (dir: string) => {
+    inTime(where);
+    const file = join(dir, 'package.json');
+    if (!existsSync(file) || !within(real(file), [root])) return;
+    const name = readPackage(file)?.name;
+    selectors.forEach((word, i) => {
+      const path = paths[i];
+      if (word === name || (path && within(dir, [path]))) {
+        found.add(dir);
+        matched.add(word);
+      }
+    });
+  };
+  if (manager === 'pnpm') visit(root);
+  for (const pattern of patterns) {
+    inTime(where);
+    if (typeof pattern !== 'string' || --remaining < 0) return undefined;
+    // Expand only literal paths and a single final star, within the project and the time and directory limits.
+    const path = pattern.replace(/\/+$/, ''), star = basename(path) === '*', parent = star ? dirname(path) : path;
+    if (/[*?{}[!]/.test(parent)) return undefined;
+    const dir = real(resolve(root, parent));
+    if (!within(dir, [root])) return undefined;
+    if (!star) {
+      visit(dir);
+      continue;
+    }
+    if (!existsSync(dir)) continue;
+    const entries = opendirSync(dir);
+    try {
+      for (let entry; (entry = entries.readSync());) {
+        if (--remaining < 0) return undefined;
+        if (entry.isDirectory() && entry.name !== 'node_modules' && !entry.name.startsWith('.')) visit(join(dir, entry.name));
+      }
+    } finally {
+      entries.closeSync();
+    }
+  }
+  return selectors.every(word => matched.has(word)) ? [...found] : undefined;
+}
+
+/** A directory option selects a different root. A workspace or filter selects members of that root. */
+function packageFolders(manager: string, args: string[], where: Where): string[] | undefined {
+  if (manager !== 'npm' && manager !== 'pnpm') return undefined;
+  const npm = manager === 'npm';
+  const selectors: string[] = [];
+  let prefix: string | undefined, includeRoot = false;
+  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+    const arg = args[i]!;
+    if (!npm && !arg.startsWith('-')) break;
+    if (!npm && /^(?:-w|-r|--workspace-root|--recursive)$/.test(arg)) return undefined;
+    if (npm && /^--(?:include-workspace-root|iwr)(?:=true)?$/.test(arg)) includeRoot = true;
+    const option = (npm ? /^(-C|-w|--prefix|--workspace)(?:=(.*))?$/ : /^(-C|-F|--dir|--filter)(?:=(.*))?$/).exec(arg);
+    if (!option) {
+      if (takesNext(manager, arg)) i++;
+      continue;
+    }
+    const value = option[2] ?? args[++i];
+    if (!value || /[$`*?{]/.test(value) || (!npm && /[!^\[]|\.\.\./.test(value))) return undefined;
+    if (/^(?:--prefix|--dir|-C)$/.test(option[1]!)) prefix = value;
+    else selectors.push(value);
+  }
+  if (!prefix && !selectors.length) return undefined;
+  const root = prefix ? place(prefix, where) : real(where.cwd);
+  if (!within(root, where.folders.map(real)) || !existsSync(join(root, 'package.json'))) return undefined;
+  if (!selectors.length) return [root];
+  const selected = selectedWorkspaces(manager, root, selectors, where);
+  return selected && includeRoot ? [root, ...selected] : selected;
+}
+
 /** Why a package script needs the owner: by its name, or by what its own text would do. */
 function script(name: string, args: string[], where: Where): string | undefined {
+  const end = args.indexOf('--'), options = end < 0 ? args : args.slice(0, end);
   // An option can name the folder of the package. A value that is none leads to the same package file as without it.
-  const values = args.flatMap((arg, index) => (takesNext(name, args[index - 1] ?? '') ? [arg] : (/^--(?:workspace|prefix|dir|cwd|filter)=(.+)$/.exec(arg)?.slice(1) ?? [])));
-  const from = [...new Set(mayBeIn(where).flatMap(cwd => [cwd, ...values.map(value => place(value, { ...where, cwd }))]))];
-  return strongest(packageWords(name, args).map(words => scriptOf(name, words, from, where)));
+  const values = options.flatMap((arg, index) => (takesNext(name, options[index - 1] ?? '') ? [arg] : (/^--(?:workspace|prefix|dir|cwd|filter)=(.+)$/.exec(arg)?.slice(1) ?? [])));
+  let certain = true;
+  const from = [...new Set(mayBeIn(where).flatMap(cwd => {
+    const here = { ...where, cwd };
+    const selected = packageFolders(name, options, here);
+    if (!selected) certain = false;
+    return selected ?? [cwd, ...values.map(value => place(value, here))];
+  }))];
+  // A resolved selector such as `-w release` names a package, never a script.
+  const choices = packageWords(name, args);
+  return strongest((certain ? choices.slice(1) : choices).map(words => scriptOf(name, words, from, where)));
 }
 function scriptOf(name: string, words: string[], from: string[], where: Where): string | undefined {
   const run = /^(run|run-script)$/.test(words[0] ?? '');
@@ -973,17 +1104,14 @@ function scriptOf(name: string, words: string[], from: string[], where: Where): 
   if (!title) return undefined;
   if (SHIPS.test(title)) return `runs the package script ${title.slice(0, 40)}, whose name says it ships or destroys something`;
   const judged = (manifest: string | undefined) => {
-    let scripts: Record<string, unknown> = {};
-    const found = manifest ? contents(manifest) : undefined, text = found?.text;
-    try {
-      if (manifest) scripts = JSON.parse(text ?? '').scripts ?? {};
-    } catch {
-      return `runs a package script that could not be read${text === undefined || found!.size > LOOK_MAX || publishes(text) ? ', and so maybe pushes to a remote' : ''}`;
-    }
+    if (!manifest) return undefined;
+    const pkg = readPackage(manifest);
+    if (!pkg) return 'runs a package script that could not be read, and so maybe pushes to a remote';
+    const scripts = pkg.scripts ?? {};
     if (typeof scripts[title] !== 'string' && !run) return undefined;
     const parts = [`pre${title}`, title, `post${title}`].map(part => {
       const text = scripts[part];
-      return typeof text === 'string' ? inside(`the package script ${part.slice(0, 40)}`, text, `${manifest} ${part}`, { ...where, cwd: dirname(manifest!), been: undefined }) : undefined;
+      return typeof text === 'string' ? inside(`the package script ${part.slice(0, 40)}`, text, `${manifest} ${part}`, { ...where, cwd: dirname(manifest), childFolders: new Set(), been: undefined }) : undefined;
     });
     return strongest([...parts, tooDeep(where)]);
   };
@@ -1044,7 +1172,7 @@ function inside(what: string, text: string, key: string, where: Where): string |
   // A script that runs itself is being read already.
   if (above.includes(key)) return TOO_DEEP;
   // What was found before still holds, unless more is known by now of what the call writes and where it goes.
-  const known = [above.length, budget.folders.size, budget.pushes, [...budget.texts.values()].reduce((sum, one) => sum + one.length, 0), ...[...budget.wrote.values()].map(from => from.size)], id = `${known.join(' ')} ${key}`;
+  const known = [above.length, workingFolders(where).size, budget.pushes, [...budget.texts.values()].reduce((sum, one) => sum + one.length, 0), ...[...budget.wrote.values()].map(from => from.size)], id = `${known.join(' ')} ${key}`;
   if (!budget.read.has(id)) budget.read.set(id, insideOnce(what, text, key, where));
   return budget.read.get(id);
 }
@@ -1082,7 +1210,7 @@ function onDisk(named: string, where: Where, as?: string): string | undefined {
   if (fits) budget.bytes += size;
   if (fits && sort === 'shell') {
     // Many scripts go to their own folder first, by a `cd` whose place is only known when it runs.
-    budget.folders.add(dirname(at));
+    workingFolders(where).add(dirname(at));
     return inside(what, text, `${at} ${where.cwd}`, { ...where, been: undefined });
   }
   if (shows(text, sort)) return pushesIn(what);
@@ -1113,15 +1241,12 @@ function targets(name: string, args: string[]): Set<string> {
  * whether it comes before the script runs, is not known: it only adds a reason to ask, and what is in the file now counts as well.
  */
 function remember(commands: Command[], text: string, documents: HereDocument[], where: Where) {
-  const { wrote, texts, folders } = where.budget!, order = new Map(commands.map((words, index) => [words, index]));
+  const { wrote, texts } = where.budget!, folders = workingFolders(where), order = new Map(commands.map((words, index) => [words, index]));
   where.budget!.pushes ||= publishes(text);
   const moves = new Set<string>();
   for (const words of commands) {
-    const { own } = apart(words), { self } = bare(own), [first = '', ...args] = self;
+    const [first = '', ...args] = bare(apart(words).own).self;
     if (MOVES.test(basename(first))) plain(args).forEach(arg => moves.add(arg));
-    // What `env -C a` and its kind start runs there.
-    if (self.length < own.length && self.length) sentTo(own.slice(0, own.length - self.length)).forEach(one => moves.add(one));
-    if (STARTS_RUN.test(basename(first)) && args.includes('run')) sentTo(args.slice(0, startAt(self) - 1)).forEach(one => moves.add(one));
   }
   // A `cd` can fail or move only a part of the line, as in `cd a | b`, and a loop or a function can run it again. So each can start from every
   // folder that one of them leads to. The loop also goes through the folders that it adds.
@@ -1133,26 +1258,28 @@ function remember(commands: Command[], text: string, documents: HereDocument[], 
       if (existsSync(one)) folders.add(one);
     }
   }
-  for (const [words, here] of walk(commands, where)) {
+  for (const [words, parent] of walk(commands, where)) {
     inTime(where);
-    const { own, files } = apart(words), [first = '', ...rest] = bare(own).self;
+    const { own, files } = apart(words), { self } = bare(own), [first = '', ...rest] = self;
+    const here = launchedIn(own, self, parent);
     if (MOVES.test(basename(first))) go(basename(first), rest, here);
-    const keep = (word: string, from: string[]) => {
-      const at = place(word, here).toLowerCase(), known = wrote.get(at) ?? new Set();
+    const keep = (word: string, from: string[], context = here) => {
+      const at = place(word, context).toLowerCase(), known = wrote.get(at) ?? new Set();
       from.forEach(one => known.add(one));
       // Once there are too many, no script is looked up among them any more.
       if (wrote.size <= WROTE_MAX) wrote.set(at, known);
     };
     /** The same with what is put into it. */
-    const put = (word: string) => {
-      keep(word, []);
-      const at = place(word, here).toLowerCase(), name = basename(word);
+    const put = (word: string, context = here) => {
+      keep(word, [], context);
+      const at = place(word, context).toLowerCase(), name = basename(word);
       const known = [words, ...sources(commands, order.get(words)!, here)].flatMap(one => prints(one, here).texts).concat(documents.filter(one => `${one.before} ${one.after}`.includes(name)).map(one => one.program));
       if (known.length && wrote.size <= WROTE_MAX) texts.set(at, [...new Set([...(texts.get(at) ?? []), ...known])]);
     };
-    files.forEach((word, index) => /^>>?$/.test(files[index - 1] ?? '') && put(word));
+    // The parent shell opens redirected files before the child starts.
+    files.forEach((word, index) => /^>>?$/.test(files[index - 1] ?? '') && put(word, parent));
     const [name = '', ...args] = basename(first) === 'git' ? rest : [basename(first), ...rest], named = args.filter(arg => !arg.startsWith('-'));
-    if (name === 'tee') named.forEach(put);
+    if (name === 'tee') named.forEach(word => put(word));
     // `ln -s a/b` makes a link `b` here.
     if (COPIES.test(name) && named.length === 1) args.push(basename(named[0]!));
     if (COPIES.test(name)) {
@@ -1256,6 +1383,26 @@ const IN_FOLDER = /^(?:-C|-D|--(?:chdir|directory|dir|cwd|prefix))$/;
 function sentTo(words: Command): string[] {
   return words.flatMap((word, index) => (IN_FOLDER.test(words[index - 1] ?? '') ? [word] : (/^--(?:chdir|directory|dir|cwd|prefix)=(.+)$/.exec(word)?.slice(1) ?? [])));
 }
+/** Apply working-directory options in launcher order. The child shares the reading budget and writes, but has its own directory history. */
+function launchedIn(words: Command, self: Command, parent: Where): Where {
+  if (!self.length) return parent;
+  const prefix = words.length - self.length;
+  const launchers = words.slice(0, prefix), moves = sentTo(launchers);
+  if (STARTS_RUN.test(basename(self[0]!)) && self.includes('run')) moves.push(...sentTo(self.slice(1, startAt(self))));
+  let here = parent;
+  for (const move of moves) {
+    const folders = mayBeIn(here).map(cwd => place(move, { ...here, cwd }));
+    here = { ...here, cwd: folders[0]!, childFolders: new Set(folders), been: undefined };
+  }
+  // Package managers can start at the nearest package root when -C names one of its subdirectories.
+  if (moves.length && launchers.some(word => /^(npm|pnpm|yarn|bun)$/.test(basename(word)))) {
+    for (const cwd of mayBeIn(here)) {
+      const manifest = nearest(cwd, 'package.json', here, lies);
+      if (manifest) here.childFolders!.add(dirname(manifest));
+    }
+  }
+  return here;
+}
 /**
  * The command itself, behind what only starts it: `if X=1 nice -n 5 bash a.sh` gives `bash a.sh`. `by` are the programs that start it. `alone`
  * and `acts` step over the same words and judge them on the way. What they learn to step over, this has to learn as well, and the other way round.
@@ -1320,10 +1467,11 @@ function shellWords(name: string, args: string[]): { own: string[]; files: strin
  * Why the scripts that a command runs need the owner: a package script, and each file that it starts by its path or gives to a shell or an
  * interpreter. The command comes without its redirects.
  */
-function runs(words: Command, where: Where): (string | undefined)[] {
-  const { self: [first = '', ...args], by } = bare(words);
+function runs(words: Command, parent: Where): (string | undefined)[] {
+  const { self, by } = bare(words), [first = '', ...args] = self, where = launchedIn(words, self, parent);
   const name = unversioned(basename(first));
-  const found = [...by, first].filter(one => one.includes('/')).map(one => file(one, where));
+  const found = by.filter(one => one.includes('/')).map(one => file(one, parent));
+  if (first.includes('/')) found.push(file(first, where));
   if (SHELLS.test(name)) {
     const { own, files, unread } = shellWords(name, args);
     // `bash -n x.sh` only checks the script and runs nothing of it.
@@ -1910,35 +2058,31 @@ export function shell(text: string, where: Where): string | undefined {
   const moving = { ...where, budget: where.budget ?? newBudget() };
   const reasons: (string | undefined)[] = [];
   try {
-    const filled = fillIn(text, moving.budget.until), documents = hereDocuments(filled);
-    for (const commands of readings(filled)) {
+    const filled = fillIn(text, moving.budget.until), documents = new Map<Command, HereDocument[]>();
+    const attached = (words: Command) => documents.get(words) ?? [];
+    for (const commands of readings(filled, documents)) {
       if (!commands) {
         reasons.push(UNREAD);
         continue;
       }
-      remember(commands, text, documents, moving);
+      remember(commands, text, commands.flatMap(attached), moving);
       if (copiesFound(commands, text, moving)) reasons.push(COPIES_PROGRAM);
-      // The commands that are given a here-document. Which of them has which is not told, so each is judged for every folder that one runs in.
-      const fed = new Map<string, { here: Where; words: Command }>(), shellFed = new Map<string, Where>();
       const order = new Map(commands.map((words, index) => [words, index]));
       for (const [words, here] of walk(commands, moving)) {
-        const { own, files } = apart(words), self = started(bare(own).self), at = { ...here };
-        if (words.includes('<<') && (words.some(runsPrograms) || runsPrograms(self[0] ?? ''))) fed.set(`${at.cwd} ${words.join(' ')}`, { here: at, words: words.some(runsPrograms) ? words : self });
+        const { own, files } = apart(words), child = bare(own).self, self = started(child), at = { ...launchedIn(own, child, here) };
         reasons.push(command(words, here));
-        if (!runsGiven(self)) continue;
-        if (words.includes('<<') && SHELLS.test(basename(self[0]!))) shellFed.set(at.cwd, at);
+        const readsInput = runsGiven(self);
+        // Judge each body while its interpreter and working directory are still known.
+        for (const { program, before } of attached(words)) {
+          const runner = runsPrograms(self[0] ?? '') ? self[0] : words.find(runsPrograms);
+          if (readsInput && SHELLS.test(basename(self[0]!))) reasons.push(shell(program, { ...at }));
+          else if (runner && !ONLY_TEXT.test(before)) reasons.push(programChanges(runner, program, words, at));
+        }
+        if (!readsInput) continue;
         const from = sources(commands, order.get(words)!, at), all = from.map(one => prints(one, at)), read = files.filter((_, index) => files[index - 1] === '<');
         // One that goes on through a pipe, or that stands in a group in front of it, and not into a file.
-        const piped = from.some(one => one.includes('<<')) ? documents.filter(one => ONLY_TEXT.test(one.before) && !/>|\btee\b/.test(one.before) && !/^[^|]*>/.test(one.after)) : [];
+        const piped = from.flatMap(attached).filter(one => ONLY_TEXT.test(one.before) && !/>|\btee\b/.test(one.before) && !/^[^|]*>/.test(one.after));
         reasons.push(...givenTo(self, [...all.flatMap(one => one.texts), ...piped.map(one => one.program), ...read.filter(one => !existsSync(place(one, at)))], [...all.flatMap(one => one.files), ...read], at));
-      }
-      // The lines of a here-document are not among the words.
-      if (fed.size || shellFed.size) {
-        for (const { before, program } of documents) {
-          const runner = before.split(/[;&|(]/).at(-1)!.split(/[\s)]+/).find(one => runsPrograms(one) || SHELLS.test(basename(one)));
-          if (runner && SHELLS.test(basename(runner))) for (const here of shellFed.values()) reasons.push(shell(program, { ...here }));
-          else if (runner || !ONLY_TEXT.test(before)) for (const { here, words } of fed.values()) reasons.push(programChanges(runner ?? words.find(runsPrograms)!, program, words, here));
-        }
       }
     }
   } catch {
