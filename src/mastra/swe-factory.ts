@@ -364,12 +364,16 @@ export class SweFactory implements FactoryIntegration {
    * Where a `-my-mac` chat works: in its own copy of each of those projects. `main` is the project's real folder.
    * This makes the copies that are missing, so only starting an agent may call it.
    */
-  async placesOf(sessionId: string, use?: CopyUse): Promise<(Profile & { main: string })[]> {
+  async placesOf(sessionId: string, use?: CopyUse) {
     const found = await this.#repositoriesOf(sessionId);
     if (!found) return [];
-    const projects = found.repositories.map(({ project }) => project);
-    const paths = await copiesFor(projects, { id: sessionId, branch: found.session.branch }, realpathSync(this.#data), use);
-    return projects.map((project, i) => ({ ...project, path: paths[i], main: project.path }));
+    const { repositories, session: { orgId, userId, factoryProjectId, branch } } = found;
+    const paths = await copiesFor(repositories.map(({ project }) => project), { id: sessionId, branch }, realpathSync(this.#data), use);
+    // Two sessions can share a copy. Bind recovery to the same records that selected it.
+    return repositories.map(({ project, id }, i) => ({
+      ...project, path: paths[i], main: project.path,
+      identity: { orgId, userId, factoryProjectId, branch, projectRepositoryId: id },
+    }));
   }
 
   /** Removes the clean copies of deleted sessions, in every project. */

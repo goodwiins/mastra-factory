@@ -1,0 +1,94 @@
+/** A one-use link from a completed Factory chat to Claude Code's own transcript. */
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type { Folder, Message } from './claude-code.js';
+
+type Scope = { model: string; tools?: string; folders: Folder[] };
+type Checkpoint = {
+  resume?: { id: string; input: string };
+  save: (id: string, history: Message[], answer: string) => void;
+};
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** A directory can be recreated at the same path. Edits inside it must not change its identity. */
+function folderKey({ path, name, base, main, github, identity }: Folder) {
+  const { dev, ino, birthtimeNs } = statSync(path, { bigint: true });
+  return [name, path, main, base, github, identity, String(dev), String(ino), String(birthtimeNs)];
+}
+
+/** Remove the pointer before the CLI can append anything to its transcript, even if the server then dies. */
+function take(file: string) {
+  try {
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return;
+    const raw = info.isFile() && info.size <= 512 && readFileSync(file, 'utf8');
+    unlinkSync(file);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // Missing, damaged or unavailable storage is a cache miss.
+  }
+}
+
+/** The chat API accepts either a string or a single text part for the same words. */
+function content({ content }: Message) {
+  return Array.isArray(content) && content.length === 1 && content[0].type === 'text' ? content[0].text : content;
+}
+
+export class ClaudeRecovery {
+  readonly #dir: string;
+  readonly #key: Buffer;
+
+  constructor(data: string, secret: string) {
+    // The bridge clears the sibling claude/ directory every time it starts.
+    this.#dir = join(data, 'claude-resume');
+    this.#key = createHmac('sha256', secret).update('claude-resume-v1').digest();
+  }
+
+  begin(chat: string, scope: Scope, messages: Message[]): Checkpoint {
+    const file = join(this.#dir, createHash('sha256').update(chat).digest('hex') + '.json');
+    let context: string, saved;
+    try {
+      mkdirSync(this.#dir, { mode: 0o700, recursive: true });
+      if (!lstatSync(this.#dir).isDirectory()) throw new Error('Invalid checkpoint folder');
+      saved = take(file);
+      context = JSON.stringify([chat, scope.model, scope.tools, scope.folders.map(folderKey)]);
+    } catch {
+      return { save() {} };
+    }
+    // Current system instructions are supplied separately on every launch. Bind all the turns
+    // that would otherwise be reconstructed, including tool calls and their individual results.
+    const sign = (id: string, history: Message[]) => {
+      const mac = createHmac('sha256', this.#key).update(context).update(id);
+      for (const message of history) {
+        if (message.role === 'system' || message.role === 'developer') continue;
+        const calls = message.tool_calls?.map(call => [call.id, call.function.name, call.function.arguments]);
+        mac.update(JSON.stringify([message.role, content(message) ?? '', message.tool_call_id, calls ?? []]));
+      }
+      return mac.digest('hex');
+    };
+    const save = (id: string, history: Message[], answer: string) => {
+      if (!UUID.test(id) || !answer.trim()) return;
+      const temp = file + '.' + randomUUID();
+      try {
+        const signature = sign(id, [...history, { role: 'assistant', content: answer }]);
+        writeFileSync(temp, JSON.stringify({ version: 1, id, signature }), { mode: 0o600, flag: 'wx' });
+        renameSync(temp, file);
+      } catch {
+        // Never lose a successful answer because its checkpoint could not be saved.
+        try { rmSync(temp, { force: true }); } catch {}
+      }
+    };
+    if (saved?.version === 1 && typeof saved.id === 'string' && UUID.test(saved.id)) {
+      const last = messages.map(message => message.role).lastIndexOf('assistant');
+      const fresh = messages.slice(last + 1);
+      if (last >= 0 && fresh.length && fresh.every(message => message.role === 'user' && typeof content(message) === 'string')
+        && saved.signature === sign(saved.id, messages.slice(0, last + 1))) {
+        const input = fresh.map(content).join('\n\n');
+        if (input.trim()) return { resume: { id: saved.id, input }, save };
+      }
+    }
+    return { save };
+  }
+}

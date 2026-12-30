@@ -32,15 +32,19 @@ import type { FactoryStorage } from '@mastra/core/storage';
 import type { CustomProvidersStorage } from '@mastra/factory/storage/domains/custom-providers/base';
 
 import type { ChatLine } from './chats.js';
+import { ClaudeRecovery } from './claude-recovery.js';
 import { CopyBusy, CopyUse } from './copy-use.js';
 import { outgoing, type Options as Sending, type Outgoing } from './outgoing.js';
 import { autoRisk, blockedReason, question, risk } from './risk.js';
 
 const NAME = 'Claude Code';
 /** `main` is the project's real folder when `path` is the session's own copy of it, and `base` the branch that copy starts from. */
-type Folder = { name: string; path: string; main?: string; base?: string };
+export type Folder = {
+  name: string; path: string; main?: string; base?: string; github?: string;
+  identity?: { orgId: string; userId: string; factoryProjectId: string | null; projectRepositoryId: string; branch: string };
+};
 type Projects = (session: string, use: CopyUse) => Promise<Folder[]>;
-type Place = { chat: string; session: string; path: string; main?: string; base?: string; others: Folder[]; mains: string[] };
+type Place = Folder & { chat: string; session: string; others: Folder[]; mains: string[] };
 
 const FULL = '-my-mac';
 /**
@@ -125,7 +129,7 @@ function gateScript() {
 }
 
 type Part = { type: string; text?: string };
-type Message = {
+export type Message = {
   role: string;
   content?: string | Part[] | null;
   tool_call_id?: string;
@@ -164,13 +168,14 @@ export function prompt(messages: Message[]) {
 /** One answer to Mastra, streamed or whole. */
 class Reply {
   #id = `chatcmpl-${randomUUID()}`;
-  #text = '';
+  content = '';
   done = false;
 
   constructor(
     readonly res: ServerResponse,
     readonly model: string,
     readonly stream: boolean,
+    readonly messages: Message[] = [],
   ) {
     if (stream) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
   }
@@ -188,7 +193,7 @@ class Reply {
 
   write(kind: 'content' | 'reasoning_content', value: string) {
     if (this.stream) this.#chunk({ [kind]: value });
-    else if (kind === 'content') this.#text += value;
+    if (kind === 'content') this.content += value;
   }
 
   finish(calls: Call[], usage?: Usage) {
@@ -206,7 +211,7 @@ class Reply {
       this.res.end('data: [DONE]\n\n');
       return;
     }
-    const message = { role: 'assistant', content: this.#text, ...(calls.length ? { tool_calls } : {}) };
+    const message = { role: 'assistant', content: this.content, ...(calls.length ? { tool_calls } : {}) };
     const choices = [{ index: 0, message, finish_reason: reason }];
     send(this.res, 200, { id: this.#id, object: 'chat.completion', created: 0, model: this.model, choices, usage });
   }
@@ -253,10 +258,9 @@ class Run {
   #stopped = false;
   #limit?: NodeJS.Timeout;
   #beat = setInterval(() => this.#reply?.beat(), 15_000);
-  /** The words of the answer, and Claude Code's own name for the conversation. */
-  said = '';
+  /** Claude Code's own name for the conversation, saved only with the last answer delivered to Mastra. */
   conversation?: string;
-  ended?: () => void;
+  ended?: (id: string, messages: Message[], answer: string) => void;
   /** For a `-my-mac` run: the chat, its folders, the gate's own secret and the tool calls the gate saw. */
   chat?: string;
   /** The names of the tools that Mastra offered when this run began. */
@@ -348,7 +352,7 @@ class Run {
         return;
       }
       const nested = Boolean(event.parent_tool_use_id);
-      if (!nested && event.session_id) this.conversation = event.session_id;
+      if (!nested && typeof event.session_id === 'string' && event.session_id) this.conversation = event.session_id;
       if (!nested && event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
       // Each such event has the whole list. What is `ambient` is not part of the work.
       if (!nested && event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
@@ -368,7 +372,6 @@ class Run {
       if (event.type === 'stream_event' && event.event.type === 'content_block_delta') {
         const { delta } = event.event;
         if (delta.type === 'text_delta') {
-          if (!nested) this.said += delta.text;
           this.#tell(reply => reply.write(nested ? 'reasoning_content' : 'content', delta.text));
         }
         if (delta.type === 'thinking_delta') this.#tell(reply => reply.write('reasoning_content', delta.thinking));
@@ -390,15 +393,15 @@ class Run {
         // A failed turn can still have background writers. In that case
         // only the child's close event can release its worktrees.
         if (!background.length) this.#releaseCopies();
-        if (!event.is_error) this.ended?.();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
         const wrote = usage.output_tokens || 0;
-        this.#tell(reply =>
-          event.is_error
-            ? reply.fail(`Claude Code: ${event.result ?? event.subtype}`)
-            : reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote }),
-        );
+        this.#tell(reply => {
+          if (event.is_error) return reply.fail(`Claude Code: ${event.result ?? event.subtype}`);
+          if (this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
+            this.ended?.(this.conversation, reply.messages, reply.content);
+          reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote });
+        });
       };
       // An earlier answer may arrive while a later message is still queued. Its
       // result cannot finish that message, even after Claude acknowledges it.
@@ -479,8 +482,6 @@ class Run {
   /** Mastra's next request goes on with this run. What Claude Code says until then is kept for it. */
   #expect() {
     this.next = true;
-    // That is a new message in the chat, and resuming compares with the last one only.
-    this.said = '';
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => this.stop(), NEXT_WAIT);
   }
@@ -491,8 +492,8 @@ class Run {
   }
 
   /** Tool results and messages during background work go to the original process. */
-  continuing(res: ServerResponse, model: string, stream: boolean) {
-    const reply = new Reply(res, this.model, stream);
+  continuing(res: ServerResponse, { model, stream = false, messages }: Request) {
+    const reply = new Reply(res, this.model, stream, messages);
     if (model !== this.model) reply.write('content', `This run still uses ${this.model}. The switch to ${model} can take effect after it finishes.\n\n`);
     return reply;
   }
@@ -556,8 +557,6 @@ class Run {
     this.#reply.finish(fresh);
     this.#deaf?.();
     this.#deaf = undefined;
-    // Mastra's message ends here, and what Claude Code says next is a new one. Resuming compares with the last one only.
-    this.said = '';
     this.#timer = setTimeout(() => this.#expire(), this.wait);
   }
 
@@ -595,8 +594,7 @@ export class ClaudeCode {
   readonly #sign: (text: string) => string;
   readonly #runs = new Map<string, Run>();
   readonly #projects: Projects;
-  /** Per chat: the Claude Code conversation to go on with, and how its last answer ended. */
-  readonly #conversations = new Map<string, { id: string; tail: string }>();
+  readonly #recovery: ClaudeRecovery;
   readonly #data: string;
   /** Mastra's side of the chats: closes a question whose time is over, and says who works and what waits. */
   readonly #chats?: Chats;
@@ -609,6 +607,7 @@ export class ClaudeCode {
     this.#chats = chats;
     this.#projects = projects;
     this.#data = data;
+    this.#recovery = new ClaudeRecovery(data, secret);
     this.#gate = { script: gate?.script ?? gateScript(), claude: gate?.claude, wait: Math.min(gate?.wait ?? GATE_WAIT, GATE_WAIT), hold: Math.min(gate?.hold ?? WAIT, WAIT), settings: gate?.settings, mode: gate?.mode ?? 'auto', sending: gate?.sending };
     this.#folder = join(data, 'claude');
     this.#key = createHmac('sha256', secret).update('claude-code').digest('hex');
@@ -712,7 +711,7 @@ export class ClaudeCode {
       // Attaching sends the calls that waited, so note first which ones these results are for.
       const answered = calls.filter(({ sent }) => sent);
       waiting.calls = calls.filter(({ sent }) => !sent);
-      const reply = waiting.continuing(res, model, stream);
+      const reply = waiting.continuing(res, request);
       const resultOf = (call: Call) => {
         const at = results.get(call.id);
         return at === undefined ? undefined : text(messages[at]);
@@ -732,7 +731,7 @@ export class ClaudeCode {
       // A request that was cut off comes again, with what this run already has in front.
       const known = going.given.length < since.length && going.given.every((words, i) => words === since[i]) ? going.given.length : 0;
       going.given = since;
-      going.attach(going.continuing(res, model, stream));
+      going.attach(going.continuing(res, request));
       going.say(since.slice(known).join('\n\n'));
       return;
     }
@@ -749,7 +748,7 @@ export class ClaudeCode {
       // Worktrees are already reserved by copiesFor. Also protect providers
       // that return prepared folders directly.
       if (place?.main) copies?.reserve(folders);
-      const reply = new Reply(res, model, stream);
+      const reply = new Reply(res, model, stream, messages);
       if (full && !place) return reply.fail('Claude Code found no project folder for this chat.');
       const script = this.#gate.script;
       if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
@@ -827,9 +826,7 @@ export class ClaudeCode {
     const talk = ['-p', '--model', name, ...effort, '--allowedTools', 'mcp__mastra', '--mcp-config', join(files, 'mcp.json')];
     const format = ['--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (place) {
-      const earlier = this.#conversations.get(place.chat);
-      const last = messages.map(({ role }) => role).lastIndexOf('assistant');
-      const goOn = earlier && last >= 0 && text(messages[last]).trim().endsWith(earlier.tail) ? earlier : undefined;
+      const { resume, save } = this.#recovery.begin(place.chat, { model, tools: run.offered, folders: [place, ...place.others] }, messages);
       const child = spawn(
         this.#gate.claude ?? join(home, '.local/bin/claude'),
         [
@@ -839,7 +836,7 @@ export class ClaudeCode {
           // The owner can write while a question waits, so this run can be given more messages.
           ...['--input-format', 'stream-json', '--replay-user-messages'],
           ...place.others.flatMap(({ path }) => ['--add-dir', path]),
-          ...(goOn ? ['--resume', goOn.id] : []),
+          ...(resume ? ['--resume', resume.id] : []),
           ...format,
         ],
         {
@@ -856,11 +853,8 @@ export class ClaudeCode {
           },
         },
       );
-      run.ended = () => {
-        const tail = run.said.trim().slice(-200);
-        if (run.conversation && tail) this.#conversations.set(place.chat, { id: run.conversation, tail });
-      };
-      run.start(child, goOn ? messages.slice(last + 1).map(text).join('\n\n') : prompt(messages), true);
+      run.ended = save;
+      run.start(child, resume?.input ?? prompt(messages), true);
       run.attach(reply);
       return;
     }
@@ -901,7 +895,7 @@ export class ClaudeCode {
     const [first, ...others] = await this.#projects(session, copies);
     if (!first) return undefined;
     const mains = [first, ...others].flatMap(({ main }) => main ?? []);
-    return { chat: String(thread), session, path: first.path, main: first.main, base: first.base, others, mains };
+    return { ...first, chat: String(thread), session, others, mains };
   }
 
   /** What the owner always allows, read each time so that `always.sh off` counts at once. Lines that this server did not write are left out. */
