@@ -37,7 +37,7 @@ const engine: SweFactory = new SweFactory({
   data,
   factories: [
     { name: 'NOUS', projects: ['nous'], linear: 'NOUS' },
-    { name: 'SWE Factory', projects: ['swe-factory', 'swe-factory-app'], linear: 'SWE Factory' },
+    { name: 'SWE Factory', projects: ['swe-factory', 'swe-factory-app', 'mastra-factory'], linear: 'SWE Factory' },
   ],
   folders: [
     {
@@ -57,6 +57,13 @@ const engine: SweFactory = new SweFactory({
       path: '~/development/swe-factory-app',
       base: 'main',
       github: 'goodwiins/swe-factory-app',
+    },
+    // Keep session worktrees outside the running server and its private data folder.
+    {
+      name: 'mastra-factory',
+      path: '~/development/mastra-factory-source',
+      base: 'main',
+      github: 'goodwiins/mastra-factory',
     },
   ],
   linear: async owner =>
