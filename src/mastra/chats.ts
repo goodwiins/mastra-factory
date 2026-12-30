@@ -64,6 +64,40 @@ export class Chats {
     return true;
   }
 
+  /** Whether the chat's turn goes on. Not after Stop, but still when Mastra only cuts a request off to add a message to it. */
+  runs(id: string, thread: string): boolean {
+    const session = this.#open.get(id)?.session;
+    return session?.thread.getId() === thread && session.run.isRunning();
+  }
+
+  /**
+   * Calls `came` when a message of the owner waits for the model's next step, also when it already does. Mastra gives such a
+   * message to the model only when the step it is in ends. The answer stops the listening.
+   */
+  listen(id: string, thread: string, came: () => void): () => void {
+    let stop = () => {};
+    let over = false;
+    const end = () => {
+      over = true;
+      stop();
+    };
+    const session = this.#open.get(id)?.session;
+    if (!session) return end;
+    void (async () => {
+      const { stream, unsubscribe } = await session.machinery.getAgent().subscribeToThread({ resourceId: session.identity.getResourceId(), threadId: thread });
+      stop = unsubscribe;
+      if (over) return stop();
+      for await (const part of stream as AsyncIterable<{ type: string; data?: { metadata?: { status?: string } } }>) {
+        if (over) return;
+        // One that is `queued` waits for the end of the whole turn, so the end of a step does not bring it.
+        if (part.type !== 'data-user-message-pending' || part.data?.metadata?.status !== 'pending') continue;
+        end();
+        came();
+      }
+    })().catch(error => console.warn(`[chats] Messages of the owner are not seen while work goes on in the background. ${error instanceof Error ? error.message : error}`));
+    return end;
+  }
+
   async status(): Promise<ChatLine[]> {
     const lines: ChatLine[] = [];
     for (const [id, { session, since, asked }] of this.#open) {
