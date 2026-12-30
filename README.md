@@ -51,7 +51,9 @@ The factory removes a worktree it made within an hour after you delete the sessi
 
 After a `-my-mac` model finishes an answer, you can restart Factory and send your next message in the same chat. Factory checks the history, owner, branch, repositories, worktrees, model and available tools. If they match, it runs `claude --resume` with just your new messages.
 
-Factory waits up to one second after the final result for Claude Code to exit cleanly. A slow exit still delivers the answer and skips the checkpoint. A changed context or missing checkpoint starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
+For a turn without background work, Factory waits up to one second after the final result for Claude Code to exit cleanly. If it takes longer, Factory delivers the answer and skips the checkpoint. When a turn includes background work, Factory waits for the worker to exit before finalizing the answer. A clean exit can then save a checkpoint even after that first second.
+
+A changed context or missing checkpoint starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
 
 A restart still interrupts work in progress. Check `./idle.sh` first. If a run was interrupted, check what it changed before sending a new message. The old worker and any pending approvals are gone. Each new worker gets its own approval gate.
 
