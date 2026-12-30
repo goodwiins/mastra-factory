@@ -75,6 +75,8 @@ The second review runs unless `./merge.sh` says off, also in a trial. When a rev
 
 **A chat stays at work until the work in its background ends too.** With the `-my-mac` models an agent can start other agents or long commands and end its answer before they are done. The chat then goes on by itself, and can still ask you something. Press Stop to end it earlier.
 
+**You can write while such work goes on.** The agent gets your message at once and answers, and the work goes on. When the agent is in the middle of an answer or a tool call, it gets the message at the end of that answer. After an hour of such work the agent takes no more messages until the work ends.
+
 **New sessions start from the newest commits on GitHub.** The server downloads them with your `gh` login, at most every five minutes per project, into its own copy. Your project folders are not touched. Without a connection, a session starts from the last known commits, and `.data/logs/server.log` has a line that starts with `[mirror]`.
 
 **Do not edit files in `src` while the factory runs in watch mode, which is the default.** Each change restarts the server at once. That stops the agents that are working and drops the questions that are waiting. Switching this folder to another branch or commit changes `src` too. To install a change:

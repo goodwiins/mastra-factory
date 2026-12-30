@@ -7,7 +7,8 @@
  *
  * A tool call ends Mastra's request while `claude` waits. Mastra's next request brings the
  * result, and the same process goes on. A new message starts a new process, except when a `-my-mac`
- * model gets it together with that result: then the same process gets both.
+ * model gets it together with that result: then the same process gets both. The same goes for a message that
+ * comes while such a model only waits for work in the background: the work goes on.
  *
  * The `-my-mac` models are different: there Claude Code works as in the owner's terminal, in the
  * real project folder, with its own tools and the owner's settings, plugins, hooks and permission
@@ -85,6 +86,8 @@ const SINGLE_MS = 20;
 const EXTRA_BATCH_MS = 12;
 /** The gate script gives up before Claude Code's own limit for it, because that limit lets the call run. */
 const GATE_WAIT = 55 * 60_000;
+/** The longest wait for Mastra's next request when one ended to bring a message. Mastra may first shorten a long chat. */
+const NEXT_WAIT = 5 * 60_000;
 const ALLOW = 'Allow once';
 const CHOICES = [
   { label: ALLOW, description: 'Run this one action. The next one is asked again.' },
@@ -244,6 +247,7 @@ class Run {
   #timer?: NodeJS.Timeout;
   #batch?: NodeJS.Timeout;
   #child?: ChildProcess;
+  #limit?: NodeJS.Timeout;
   #beat = setInterval(() => this.#reply?.beat(), 15_000);
   /** The words of the answer, and Claude Code's own name for the conversation. */
   said = '';
@@ -267,6 +271,17 @@ class Run {
   open = false;
   /** Messages that Claude Code has not taken up yet. */
   readonly #unread = new Set<string>();
+  /** Listens for messages of the owner while Claude Code only waits for work in the background, and gives what stops that. */
+  listen?: (came: () => void) => () => void;
+  /** Whether the chat's turn goes on, although Mastra closed its request. */
+  goesOn?: () => boolean;
+  /** Mastra's request ended to bring a message, and its next one belongs to this run. */
+  next = false;
+  /** The owner's words at the end of Mastra's last request. A request that was cut off comes again with them. */
+  given: string[] = [];
+  /** Claude Code ended a turn while work goes on in the background. */
+  #idle = false;
+  #deaf?: () => void;
   readonly since = Date.now();
   /** The id of the chat's session, when Mastra sent one. */
   session?: string;
@@ -321,6 +336,9 @@ class Run {
       if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
         background = event.tasks.filter((task: { ambient?: boolean }) => !task.ambient).map((task: { description?: string }) => String(task.description ?? '').split('\n')[0]!.slice(0, 160));
       if (background.length) worked = true;
+      // Claude Code takes messages while such work goes on. After it, `claude` has to end by itself, and does when it can get no more.
+      else if (this.#idle && !this.next) this.#close();
+      if (event.type === 'stream_event' && !event.parent_tool_use_id) this.#busy();
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -359,12 +377,13 @@ class Run {
             : reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote }),
         );
       };
-      // Without more to read, `claude` ends by itself, after it answered what it has already been given.
-      if (this.open) child.stdin!.end();
-      this.open = false;
       last = (this.#unread.size || worked) && !event.is_error ? end : undefined;
-      if (!last) end();
-      else if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
+      // Without more to read, `claude` ends by itself, after it answered what it has already been given.
+      if (!last || !(background.length || this.next)) this.#close();
+      if (!last) return end();
+      this.#idle = true;
+      this.#hear();
+      if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
     });
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
     child.on('close', code => {
@@ -392,6 +411,41 @@ class Run {
     this.#child?.kill();
   }
 
+  /** `claude` gets no more messages. It ends when it has answered them and its work in the background is over. */
+  #close() {
+    clearTimeout(this.#limit);
+    if (this.open) this.#child?.stdin!.end();
+    this.open = false;
+  }
+
+  #busy() {
+    this.#idle = false;
+    this.#deaf?.();
+    this.#deaf = undefined;
+  }
+
+  /** Ends Mastra's request when the owner writes while Claude Code only waits. Mastra's next one then brings the message. */
+  #hear() {
+    if (!this.#idle || !this.open || this.#deaf || !this.#reply || this.#reply.done) return;
+    // Claude Code limits its wait for such work itself, but only once it can get no more messages.
+    this.#limit ??= setTimeout(() => this.#close(), this.wait);
+    this.#deaf = this.listen?.(() => {
+      this.#deaf = undefined;
+      if (!this.#idle || !this.open || !this.#reply || this.#reply.done) return;
+      this.#reply.finish([]);
+      this.#expect();
+    });
+  }
+
+  /** Mastra's next request goes on with this run. What Claude Code says until then is kept for it. */
+  #expect() {
+    this.next = true;
+    // That is a new message in the chat, and resuming compares with the last one only.
+    this.said = '';
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.stop(), NEXT_WAIT);
+  }
+
   #tell(what: (reply: Reply) => void) {
     if (this.#reply && !this.#reply.done) what(this.#reply);
     else this.#held.push(what);
@@ -401,12 +455,20 @@ class Run {
   attach(reply: Reply) {
     clearTimeout(this.#timer);
     this.#reply = reply;
+    this.next = false;
     reply.res.on('close', () => {
-      if (!reply.done) this.stop();
+      if (reply.done) return;
+      // Stop, or a message that came before Claude Code said a word: Mastra then asks again, with the message.
+      if (!this.open || !this.goesOn?.()) return this.stop();
+      reply.done = true;
+      this.#deaf?.();
+      this.#deaf = undefined;
+      this.#expect();
     });
     for (const what of this.#held.splice(0)) this.#tell(what);
     if (this.#over) return this.stop();
     this.#pass();
+    this.#hear();
   }
 
   /** `claude` called a tool. Calls made together go to Mastra together. */
@@ -446,12 +508,17 @@ class Run {
     const fresh = ask ? [ask] : waiting;
     for (const call of fresh) call.sent = true;
     this.#reply.finish(fresh);
+    this.#deaf?.();
+    this.#deaf = undefined;
     // Mastra's message ends here, and what Claude Code says next is a new one. Resuming compares with the last one only.
     this.said = '';
     this.#timer = setTimeout(() => this.#expire(), this.wait);
   }
 
   stop() {
+    this.#busy();
+    this.open = false;
+    clearTimeout(this.#limit);
     clearTimeout(this.#timer);
     clearTimeout(this.#batch);
     clearInterval(this.#beat);
@@ -461,7 +528,12 @@ class Run {
   }
 }
 
-type Chats = { close: (session: string, call: string, words: string) => Promise<boolean | 'gone'>; status: () => Promise<ChatLine[]> };
+type Chats = {
+  close: (session: string, call: string, words: string) => Promise<boolean | 'gone'>;
+  status: () => Promise<ChatLine[]>;
+  runs?: (session: string, thread: string) => boolean;
+  listen?: (session: string, thread: string, came: () => void) => () => void;
+};
 
 /** The session's id, which starts the id of each of its chats. */
 const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
@@ -601,6 +673,18 @@ export class ClaudeCode {
       for (const call of answered) call.answer(resultOf(call) ?? 'No result.');
       // The answer goes first, so an Allow still counts for the action it was given for.
       if (both) waiting.say(after.map(text).join('\n\n'));
+      waiting.given = after.map(text);
+      return;
+    }
+    // What the owner wrote since the model's last words.
+    const since = messages.slice(messages.map(({ role }) => role === 'user').lastIndexOf(false) + 1).map(text);
+    const going = [...this.#runs.values()].find(run => run.next && run.chat === thread && run.open && run.offered === offered);
+    if (going && since.length && model.endsWith(FULL)) {
+      // A request that was cut off comes again, with what this run already has in front.
+      const known = going.given.length < since.length && going.given.every((words, i) => words === since[i]) ? going.given.length : 0;
+      going.given = since;
+      going.attach(new Reply(res, model, stream));
+      going.say(since.slice(known).join('\n\n'));
       return;
     }
     // Only starting a process needs the project's folders. A running process keeps its original scope.
@@ -649,6 +733,9 @@ export class ClaudeCode {
       run.folders = [place.path, ...place.others];
       run.mains = place.mains;
       run.main = place.main;
+      run.given = since;
+      run.goesOn = () => this.#chats?.runs?.(place.session, place.chat) ?? false;
+      run.listen = came => this.#chats?.listen?.(place.session, place.chat, came) ?? (() => {});
       // These settings are for this run only. They add the gate beside the owner's own hooks, and
       // keep hooks on even where a settings file turns them off. The secret stays in a file, so
       // that it is not seen in the list of running programs.
