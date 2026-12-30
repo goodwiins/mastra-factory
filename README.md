@@ -157,7 +157,7 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 
 ## Traces
 
-A trace is the record of one agent run: its model calls, tools and memory, with their times. `node traces.mjs` lists the newest ones, and `node traces.mjs <start of its name>` shows the steps of one. It reads a copy, so you can use it while the factory works. With the `-my-mac` models the tools that Claude Code uses by itself are not in a trace.
+A trace is the record of one agent run: its model calls, tools and memory, with their times. `node traces.mjs` lists the newest ones, and `node traces.mjs <start of its name>` shows the steps of one. It reads a copy, so you can use it while the factory works. With the `-my-mac` models the tools that Claude Code uses by itself are not in the trace file. The steps of one trace show them all the same, as `claude code: '<tool>'`. A call of one of its subagents shows as `claude code agent: '<tool>'`. They come from Claude Code's own logs in `~/.claude/projects`, which Claude Code removes by its own rules. A chat that works in a worktree that was there before, and not in `factory-<chat>`, has no such lines. Two chats that work on one card share a worktree, and their calls are then not told apart. Whether a call was allowed at once or asked about is not shown.
 
 Traces stay on this Mac, in `observability.duckdb` in the folder that the table above names. Do not open that file while the factory runs. It holds what was said in the chats, as plain text, also a password that somebody typed there. `./backup.sh` leaves it out.
 
