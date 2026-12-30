@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { ClaudeCode } from './mastra/claude-code.js';
+import { ClaudeCode, CLOSED } from './mastra/claude-code.js';
 
 const secret = 'made up state secret';
 const key = createHmac('sha256', secret).update('claude-code').digest('hex');
@@ -383,9 +383,18 @@ async function check() {
       assert.equal(other.words, answer, 'ordinary results can start a new worker');
       assert.match(latest().input, /ordinary result/);
     }
-    for (const receipt of [pending.at(-1)!, oldGate.at(-1)!]) {
+    const trimmed = ['Deny', CLOSED].flatMap(label => {
+      const content = 'User answered: ' + label;
+      return [content, JSON.stringify({ content, isError: false })].map(content =>
+        ({ role: 'tool', tool_call_id: 'call_' + randomUUID(), content }));
+    });
+    for (const receipt of [pending.at(-1)!, oldGate.at(-1)!, ...trimmed]) {
+      const count = launches().length;
+      assert.equal((await send(randomUUID(), [receipt])).status, 502, 'a gate receipt alone must not start work');
+      assert.equal(launches().length, count);
       const shortened = await send(randomUUID(), [receipt, user('new direction')]);
       assert.equal(shortened.words, answer);
+      assert.match(latest().input, /new direction/);
       assert.doesNotMatch(latest().input, /User answered:/, 'a shortened history must still withhold the gate decision');
     }
     const uncertain = randomUUID();

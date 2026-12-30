@@ -99,7 +99,8 @@ try {
   assert.deepEqual(places.map(({ base }) => base), ['develop', 'main']);
   for (const place of places) {
     assert.deepEqual(place.identity, {
-      orgId, userId, branch: wide.branch, checkout: 'refs/heads/factory/wide', ...links.get(place.name as Name),
+      orgId, userId, branch: wide.branch, ...links.get(place.name as Name),
+      checkout: { headFile: join(git(place.path, 'rev-parse', '--absolute-git-dir'), 'HEAD') },
     }, 'recovery uses the actual Factory owner, branch and each repository link');
   }
   console.log('PASS the other project of the same factory is a copy too, from its own base branch');
@@ -123,6 +124,17 @@ try {
   assert(!await canResumeAfter(() => git(secondary, 'checkout', '-q', wide.branch)), 'back on the card branch');
   assert(!await canResumeAfter(() => git(places[0].path, 'checkout', '-q', '--detach')), 'primary worktree detached');
   git(places[0].path, 'checkout', '-q', wide.branch);
+  // Reviewing a different commit can be part of the turn itself. Match its final checkout.
+  for (const restore of [false, true]) {
+    const id = randomUUID();
+    const turn = recovery.begin(wide.sessionId, await scope(), firstTurn);
+    git(secondary, 'checkout', '-q', '--detach', 'HEAD^');
+    turn.save(id, firstTurn, 'done');
+    if (restore) git(secondary, 'checkout', '-q', wide.branch);
+    const next = recovery.begin(wide.sessionId, await scope(), follow);
+    assert.equal(next.resume?.id, restore ? undefined : id, 'resume only at the checkout where work finished');
+    if (!restore) git(secondary, 'checkout', '-q', wide.branch);
+  }
   console.log('PASS recovery follows the actual branch or detached commit in each worktree');
 
   const made = async (branch: string) => {

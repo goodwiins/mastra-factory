@@ -35,6 +35,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (value === 'unread') break;
   emit({ ...message, isReplay: true });
   if (value === 'unfinished') break;
+  if (value === 'finishing') {
+    // EOF proves the bridge received the result. Hold the process open until the test releases it.
+    process.stdin.once('end', () => writeFileSync('finishing', ''));
+    setTimeout(() => process.exit(1), 15_000);
+    setInterval(() => { if (existsSync('exit-now')) process.exit(0); }, 10);
+    text('complete');
+    emit({ type: 'result', is_error: false, session_id: message.uuid, usage: {} });
+    continue;
+  }
   if (value === 'stopping' || value === 'stubborn' || value === 'background-error') {
     process.on('SIGTERM', () => {
       if (value === 'stopping') result();
@@ -152,6 +161,17 @@ try {
   check('same model continues without a notice', finished.words === 'answered on sonnet', finished);
   const released = await send(other, 'hello');
   check('completed worker releases the copies', released.words === 'answered on sonnet', released);
+
+  const ending = send(session('finishing', 'during-exit'), 'finishing');
+  const finishing = join(data, 'finishing'), reserved = join(data, 'during-exit');
+  try {
+    await waitFor(() => existsSync(join(finishing, 'finishing')));
+    check('keep the checkout reserved until the checkpoint decision', CopyUse.busy([reserved]), reserved);
+  } finally {
+    writeFileSync(join(finishing, 'exit-now'), '');
+  }
+  assert.equal((await ending).words, 'complete');
+  assert(!CopyUse.busy([reserved]));
 
   // Close the HTTP request as Stop does. Even a result during shutdown cannot
   // let another worker into either folder before the first one has exited.

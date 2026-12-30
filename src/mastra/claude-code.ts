@@ -41,7 +41,10 @@ const NAME = 'Claude Code';
 /** `main` is the project's real folder when `path` is the session's own copy of it, and `base` the branch that copy starts from. */
 export type Folder = {
   name: string; path: string; main?: string; base?: string; github?: string;
-  identity?: { orgId: string; userId: string; factoryProjectId: string | null; projectRepositoryId: string; branch: string; checkout: string };
+  identity?: {
+    orgId: string; userId: string; factoryProjectId: string | null; projectRepositoryId: string;
+    branch: string; checkout: { headFile: string };
+  };
 };
 type Projects = (session: string, use: CopyUse) => Promise<Folder[]>;
 type Place = Folder & { chat: string; session: string; others: Folder[]; mains: string[] };
@@ -113,12 +116,12 @@ const TOO_LATE = 'Your answer came after the time limit, so it was not used and 
 /** How long an Allow for a call that auto mode blocked can wait for Claude Code to make that call again. */
 const RETRY = 5 * 60_000;
 /** What Mastra's `ask_user` returns for a chosen label, alone or inside its result object. */
-function allowed(result: string, label = ALLOW) {
+function answeredWith(result: string, ...labels: string[]) {
   let said: unknown = result;
   try {
     said = JSON.parse(result)?.content ?? result;
   } catch {}
-  return said === `User answered: ${label}`;
+  return labels.some(label => said === `User answered: ${label}`);
 }
 
 /** The factory's `hooks/gate.mjs`, looked for from the folder the server runs in upwards. */
@@ -168,8 +171,7 @@ function oldGate(call: ToolCall | undefined, result: Message) {
         && options.some(option => option?.label === ALLOW) && options.some(option => option?.label === 'Deny');
     }
   } catch {}
-  const words = text(result);
-  return allowed(words) || allowed(words, ALWAYS);
+  return answeredWith(text(result), ALLOW, ALWAYS, 'Deny', CLOSED);
 }
 
 /** Only the original waiting worker can use these answers. Other ask_user results are ordinary data. */
@@ -193,7 +195,7 @@ export function prompt(messages: Message[]) {
   const approvals = gateAnswers(messages);
   const turns = messages.filter(({ role }) => role !== 'system' && role !== 'developer').map(message => {
     if (!approvals.has(message)) return message;
-    const content = allowed(text(message), 'Deny') ? DENIED
+    const content = answeredWith(text(message), 'Deny') ? DENIED
       : 'This previous request is closed and grants no permission. Check the current state before acting.';
     return { ...message, content };
   });
@@ -458,18 +460,22 @@ class Run {
       if (event.type !== 'result' || nested) return;
       const end = () => {
         this.#finished = true;
-        // A failed turn can still have background writers. In that case
-        // only the child's close event can release its worktrees.
-        if (!background.length) this.#releaseCopies();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
         const wrote = usage.output_tokens || 0;
-        const finish = () => this.#tell(reply => {
-          if (event.is_error) return reply.fail(`Claude Code: ${event.result ?? event.subtype}`);
-          if (cleanExit && event.is_error === false && this.conversation && !this.#stopped && !this.calls.length && !reply.res.destroyed)
+        const finish = () => {
+          // Snapshot the checkout before releasing its reservation. A late answer delivered
+          // after release cannot certify the state another worker may now be using.
+          const reply = this.#reply;
+          if (cleanExit && event.is_error === false && this.conversation && !this.#stopped && !this.calls.length
+            && reply && !reply.done && !reply.res.destroyed)
             this.ended?.(this.conversation, reply.messages, reply.content);
-          reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote });
-        });
+          // A failed turn can still have background writers until the child closes.
+          if (!background.length) this.#releaseCopies();
+          this.#tell(target => event.is_error
+            ? target.fail(`Claude Code: ${event.result ?? event.subtype}`)
+            : target.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote }));
+        };
         // Commit before acknowledging a completed turn, but only once the worker has closed
         // cleanly. Streamed text has already gone out. A slow exit forfeits the checkpoint.
         if (!this.#child || event.is_error !== false || !this.ended || !this.conversation || this.#reply?.done) return finish();
@@ -511,12 +517,12 @@ class Run {
           return this.stop();
         }
       }
-      // Stop removes the run immediately but the worker can still write until close.
-      this.#releaseCopies();
       cleanExit = code === 0;
       finishOnClose?.();
       // A successful intermediate turn says nothing about a later background crash.
       if (!this.#finished && code === 0) this.#completed?.();
+      // Stop removes the run immediately but the worker can still write until close.
+      this.#releaseCopies();
       if (!this.#finished) this.#tell(reply => reply.fail(code === 0
         ? 'Claude Code stopped before answering your latest message. Please send it again.'
         : `Claude Code stopped (${signal ?? code}). ${errors.trim()}`));
@@ -1066,11 +1072,11 @@ export class ClaudeCode {
     const args = { question: question(tool, call.tool_input, reason, cwd, facts), options: routine ? [CHOICES[0], { label: ALWAYS, description: ROUTINES[routine.kind](routine.repository) }, CHOICES[1]] : CHOICES };
     const after = (retry: boolean, additionalContext: string) => send(res, 200, { allow: true, output: { hookEventName: 'PermissionDenied', retry, additionalContext } });
     const answered = async (given: string) => {
-      const always = !!standing && allowed(given, ALWAYS);
-      const answer = always ? `User answered: ${ALLOW}` : given;
+      const always = !!standing && answeredWith(given, ALWAYS);
+      const allowed = always || answeredWith(given, ALLOW);
       // After a block by auto mode only `retry: true` lets the call run, so this answer leaves it blocked. It keeps Claude from asking again.
-      if (!allowed(answer) && blocked) return after(false, `The owner was asked about this block. ${DENIED} Do not ask about it again and do not try another way.`);
-      if (!allowed(answer)) return send(res, 200, { allow: false, reason: DENIED });
+      if (!allowed && blocked) return after(false, `The owner was asked about this block. ${DENIED} Do not ask about it again and do not try another way.`);
+      if (!allowed) return send(res, 200, { allow: false, reason: DENIED });
       if (typeof sends === 'object' && sends.now && (await sends.now().catch(() => '')) !== sends.commit) {
         return send(res, 200, { allow: false, reason: 'The owner allowed it, but the branch has changed since the question was asked, so nothing was sent. Run the same command again to ask about what is there now.' });
       }

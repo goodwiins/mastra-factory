@@ -18,6 +18,17 @@ function folderKey({ path, name, base, main, github, identity }: Folder) {
   return [name, path, main, base, github, identity, String(dev), String(ino), String(birthtimeNs)];
 }
 
+/** A named branch keeps its identity when the worker commits. A detached review is
+ * specific to one commit. Unrecognized Git metadata disables only this checkpoint. */
+function checkoutKey({ identity }: Folder) {
+  if (!identity?.checkout) return;
+  const { headFile } = identity.checkout;
+  if (!lstatSync(headFile).isFile()) throw new Error('Missing worktree HEAD');
+  const head = readFileSync(headFile, 'utf8').trim();
+  if (head === `ref: refs/heads/${identity.branch}` || /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) return head;
+  throw new Error('Unexpected worktree HEAD');
+}
+
 /** Remove the pointer before the CLI can append anything to its transcript, even if the server then dies. */
 function take(file: string) {
   try {
@@ -81,19 +92,21 @@ export class ClaudeRecovery {
 
   begin(chat: string, scope: Scope, messages: Message[]): Checkpoint {
     const file = join(this.#dir, createHash('sha256').update(chat).digest('hex') + '.json');
-    let context: string, saved;
+    const checkouts = () => JSON.stringify(scope.folders.map(checkoutKey));
+    let context: string, initial: string, saved;
     try {
       mkdirSync(this.#dir, { mode: 0o700, recursive: true });
       if (!lstatSync(this.#dir).isDirectory()) throw new Error('Invalid checkpoint folder');
       saved = take(file);
       context = JSON.stringify([chat, scope.model, scope.tools, scope.folders.map(folderKey)]);
+      initial = checkouts();
     } catch {
       return { save() {} };
     }
     // Current system instructions are supplied separately on every launch. Bind all the turns
     // that would otherwise be reconstructed, including tool calls and their individual results.
-    const sign = (id: string, history: Message[]) => {
-      const mac = createHmac('sha256', this.#key).update(context).update(id);
+    const sign = (id: string, history: Message[], heads: string) => {
+      const mac = createHmac('sha256', this.#key).update(context).update(heads).update(id);
       for (const message of history) if (turn(message)) mac.update(turnKey(message));
       return mac.digest('hex');
     };
@@ -101,7 +114,7 @@ export class ClaudeRecovery {
       if (!UUID.test(id) || !answer.trim()) return;
       const temp = file + '.' + randomUUID();
       try {
-        const signature = sign(id, [...history, { role: 'assistant', content: answer }]);
+        const signature = sign(id, [...history, { role: 'assistant', content: answer }], checkouts());
         writeFileSync(temp, JSON.stringify({ version: 1, id, signature }), { mode: 0o600, flag: 'wx' });
         renameSync(temp, file);
       } catch {
@@ -113,7 +126,7 @@ export class ClaudeRecovery {
       const last = messages.map(message => message.role).lastIndexOf('assistant');
       const fresh = messages.slice(last + 1);
       if (last >= 0 && fresh.length && fresh.every(message => message.role === 'user' && typeof content(message) === 'string')
-        && saved.signature === sign(saved.id, messages.slice(0, last + 1))) {
+        && saved.signature === sign(saved.id, messages.slice(0, last + 1), initial)) {
         const input = fresh.map(content).join('\n\n');
         if (input.trim()) return { resume: { id: saved.id, input }, save };
       }

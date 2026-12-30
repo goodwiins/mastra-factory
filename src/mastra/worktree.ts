@@ -24,7 +24,7 @@ const CARRY = ['.mcp.json', '.claude/mcp.json', '.claude/settings.json', '.claud
 const IGNORE = join(userInfo().homedir, '.config', 'git', 'ignore');
 
 export type Source = { name: string; path: string; base: string };
-type Entry = { path: string; branch?: string; head?: string };
+type Entry = { path: string; branch?: string };
 
 const start = (folder: string, ...args: string[]) =>
   run('/usr/bin/git', ['-C', folder, '-c', 'core.hooksPath=/dev/null', '-c', `core.excludesFile=${IGNORE}`, ...args], {
@@ -55,7 +55,7 @@ async function entries(main: string): Promise<Entry[]> {
   return text.split('\0\0').filter(Boolean).map(part => {
     const lines = part.split('\0');
     const value = (key: string) => lines.find(line => line.startsWith(`${key} `))?.slice(key.length + 1);
-    return { path: value('worktree')!, branch: value('branch')?.replace(/^refs\/heads\//, ''), head: value('HEAD') };
+    return { path: value('worktree')!, branch: value('branch')?.replace(/^refs\/heads\//, '') };
   });
 }
 
@@ -208,15 +208,10 @@ async function planCopy(project: Source, { id, branch }: Session, factory: strin
   const all = await entries(main);
   const known = all.find(({ path }) => path === own);
   let copy = own;
-  // A new copy or a shared holder is always on the requested branch. A session's
-  // existing copy can instead be detached at a particular review commit.
-  let checkout = `refs/heads/${branch}`;
   let create: (() => Promise<void>) | undefined;
   if (known && existsSync(own)) {
-    if (!known.branch) {
-      if (!known.head) throw new Error(`Git did not report the checked out commit for ${own}.`);
-      checkout = known.head;
-    } else if (known.branch !== branch) {
+    // A review can deliberately be detached. A different named branch is never this card's.
+    if (known.branch && known.branch !== branch) {
       throw new Error(`${own} is on ${known.branch}. Save your changes and switch it back to ${branch}, then send the message again.`);
     }
   } else {
@@ -246,8 +241,11 @@ async function planCopy(project: Source, { id, branch }: Session, factory: strin
     const list = users(note);
     if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
     await carry(main, copy, join(dirname(list), 'factory-carried.json'), owned);
+    // maker resolved this worktree's own Git directory. A worker can detach during a
+    // review, so recovery needs to read its HEAD again when the answer is complete.
+    return { path: copy, checkout: { headFile: join(dirname(note), 'HEAD') } };
   };
-  return { copy, checkout, prepare };
+  return { copy, prepare };
 }
 
 /** Reserve all copies together before even one of them is touched. The bridge
@@ -264,10 +262,11 @@ export async function copiesWithCheckouts(projects: Source[], session: Session, 
     reservation.reserve(paths);
     // A failed preparation must not release a sibling's copy while it is still writing.
     const results = await Promise.allSettled(plans.map(plan => plan.prepare()));
-    const failure = results.find(result => result.status === 'rejected');
-    if (!use || failure) reservation.release();
-    if (failure) throw failure.reason;
-    return plans.map(({ copy, checkout }) => ({ path: copy, checkout }));
+    if (!use || results.some(result => result.status === 'rejected')) reservation.release();
+    return results.map(result => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
   });
 }
 
