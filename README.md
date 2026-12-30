@@ -55,7 +55,7 @@ For a turn without background work, Factory waits up to one second after the fin
 
 A changed context or missing checkpoint starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
 
-A restart still interrupts work in progress. Check `./idle.sh` first. If a run was interrupted, check what it changed before sending a new message. The old worker and any pending approvals are gone. Each new worker gets its own approval gate.
+A restart still interrupts work in progress. Check `./idle.sh` first. If a run was interrupted, check what it changed before sending a new message. Factory keeps ordinary answers and tool results when it rebuilds the chat. An approval belongs to the worker that asked for it and cannot start work after that worker ends. Each new worker gets its own approval gate.
 
 ## On this Mac
 

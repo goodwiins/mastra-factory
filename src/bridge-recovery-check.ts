@@ -304,10 +304,51 @@ async function check() {
     console.log('PASS killing the bridge during approval loses the pending action and retires the old checkpoint');
 
     const problems: string[] = [];
-    const queued = await send(interrupted, [...pending, user('new direction'), user('and a follow-up')]);
+    const newDirection = [...pending, user('new direction'), user('and a follow-up')];
+    const queued = await send(interrupted, newDirection);
     assert.equal(queued.words, answer);
     assert.match(latest().input, /new direction[\s\S]*and a follow-up/);
     if (latest().input.includes('User answered: Allow once')) problems.push('orphaned approval forwarded with queued messages');
+    const continued = [...newDirection, { role: 'assistant', content: queued.words }];
+    const beforeRetry = launches().length;
+    assert.equal((await send(interrupted, [...continued, user('missing')], true)).words, answer);
+    assert.equal(launches().length, beforeRetry + 2, 'exercise the full-history retry after a later missing transcript');
+    assert.match(latest().input, /new direction/);
+    if (latest().input.includes('User answered: Allow once')) problems.push('approval reappeared on the missing transcript retry');
+    await send(interrupted, [...continued, user('next phase')], false, 'submit_plan');
+    if (latest().input.includes('User answered: Allow once')) problems.push('approval reappeared after a phase change');
+
+    // A phase change starts a new worker while the previous one still waits for ordinary MCP results.
+    const cards = randomUUID();
+    const pair = await send(cards, [user('two calls')]);
+    assert.equal(pair.calls.length, 2);
+    const plan = await send(cards, [
+      user('two calls'), { role: 'assistant', content: '', tool_calls: pair.calls },
+      ...pair.calls.map((call, i) => ({ role: 'tool', tool_call_id: call.id, content: 'Card title ' + i })),
+      user('plan for both cards'),
+    ], true, 'submit_plan');
+    assert.equal(plan.words, answer);
+    assert.match(latest().input, /plan for both cards/);
+    if (![0, 1].every(i => latest().input.includes('Card title ' + i))) problems.push('ordinary tool results lost on phase change');
+
+    // Older chats used the same ID format for gate questions and ordinary ask_user calls.
+    const oldQuestion = (args: object, choice: string) => {
+      const id = 'call_' + randomUUID();
+      const tool_calls = [{ id, function: { name: 'ask_user', arguments: JSON.stringify(args) } }];
+      return [user('choose'), { role: 'assistant', content: null, tool_calls },
+        { role: 'tool', tool_call_id: id, content: JSON.stringify({ content: 'User answered: ' + choice, isError: false }) }];
+    };
+    const ordinary = oldQuestion({ question: 'Which base branch?' }, 'Use develop');
+    assert.equal((await send(randomUUID(), [...ordinary, user('plan with my answer')])).words, answer);
+    if (!latest().input.includes('Use develop')) problems.push('ordinary owner answer lost');
+    const oldGate = oldQuestion({
+      question: 'Claude Code wants to run a command in ~/repo. Asked because it pushes to a remote.',
+      options: ['Allow once', 'Always allow', 'Deny'].map(label => ({ label })),
+    }, 'Always allow');
+    assert.equal((await send(randomUUID(), oldGate)).status, 502);
+    await send(randomUUID(), [...oldGate, history[1], ...ordinary, user('continue')]);
+    if (latest().input.includes('User answered: Always allow') || !latest().input.includes('Use develop'))
+      problems.push('historical gate and ordinary question confused');
 
     for (const input of ['crash after result', 'partial', 'quiet']) {
       const thread = randomUUID();
@@ -337,9 +378,16 @@ async function check() {
     assert.deepEqual(problems, []);
     console.log('PASS queued words survive a lost approval and only clean, complete, unedited turns resume');
 
-    const other = await send(randomUUID(), [user('question'), { role: 'tool', tool_call_id: 'call_from_another_provider', content: 'ordinary result' }]);
-    assert.equal(other.words, answer, 'only tool IDs issued by this bridge belong to its dead workers');
-    assert.match(latest().input, /ordinary result/);
+    for (const id of ['call_from_another_provider', 'call_gate_status', 'call_' + randomUUID()]) {
+      const other = await send(randomUUID(), [user('question'), { role: 'tool', tool_call_id: id, content: 'ordinary result' }]);
+      assert.equal(other.words, answer, 'ordinary results can start a new worker');
+      assert.match(latest().input, /ordinary result/);
+    }
+    for (const receipt of [pending.at(-1)!, oldGate.at(-1)!]) {
+      const shortened = await send(randomUUID(), [receipt, user('new direction')]);
+      assert.equal(shortened.words, answer);
+      assert.doesNotMatch(latest().input, /User answered:/, 'a shortened history must still withhold the gate decision');
+    }
     const uncertain = randomUUID();
     await send(uncertain, [user('unknown outcome')]);
     await send(uncertain, [user('unknown outcome'), history[1], user('next')]);

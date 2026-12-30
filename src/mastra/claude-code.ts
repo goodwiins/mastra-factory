@@ -131,11 +131,12 @@ function gateScript() {
 }
 
 type Part = { type: string; text?: string };
+type ToolCall = { id: string; function: { name: string; arguments: string } };
 export type Message = {
   role: string;
   content?: string | Part[] | null;
   tool_call_id?: string;
-  tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+  tool_calls?: ToolCall[];
 };
 type Request = {
   model: string;
@@ -144,8 +145,8 @@ type Request = {
   reasoning_effort?: string;
   tools?: { function: { name: string; description?: string; parameters?: object } }[];
 };
-/** A call marked `alone` is a question of the Allow or Deny check. It goes to Mastra by itself. With `late`, its time is over. */
-type Call = { id: string; name: string; args: unknown; sent: boolean; alone: boolean; late?: boolean; answer: (text: string) => void };
+/** A gate question goes to Mastra by itself. With `late`, its time is over. */
+type Call = { id: string; name: string; args: unknown; sent: boolean; gate: boolean; late?: boolean; answer: (text: string) => void };
 type Usage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 type ResumeRetry = { id: string; fresh: () => void };
 
@@ -154,9 +155,48 @@ const text = ({ content }: Message) =>
     ? content
     : (content ?? []).map(part => (part.type === 'text' ? part.text : `[${part.type} left out]`)).join('\n');
 
+// Run.call marks new IDs with gate or mcp. Older IDs carry only a UUID.
+const GATE_OR_LEGACY = /^call_(gate_)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** For old IDs recognize the gate's question. A shortened history may retain just the answer. */
+function oldGate(call: ToolCall | undefined, result: Message) {
+  if (call && call.function.name !== 'ask_user') return false;
+  try {
+    if (call) {
+      const { question, options } = JSON.parse(call.function.arguments);
+      return typeof question === 'string' && question.startsWith('Claude Code wants to ') && Array.isArray(options)
+        && options.some(option => option?.label === ALLOW) && options.some(option => option?.label === 'Deny');
+    }
+  } catch {}
+  const words = text(result);
+  return allowed(words) || allowed(words, ALWAYS);
+}
+
+/** Only the original waiting worker can use these answers. Other ask_user results are ordinary data. */
+function gateAnswers(messages: Message[]) {
+  const calls = new Map<string, ToolCall>();
+  const answers = new Set<Message>();
+  for (const message of messages) {
+    for (const call of message.tool_calls ?? []) calls.set(call.id, call);
+    const id = message.tool_call_id;
+    if (message.role !== 'tool' || !id) continue;
+    const match = GATE_OR_LEGACY.exec(id);
+    if (match && (match[1] || oldGate(calls.get(id), message))) answers.add(message);
+  }
+  return answers;
+}
+
 /** `claude` takes one prompt, so earlier turns go in as a transcript. */
 export function prompt(messages: Message[]) {
-  const turns = messages.filter(({ role }) => role !== 'system' && role !== 'developer');
+  // Render the whole history this way on every fresh launch, including a missing-transcript
+  // retry. Leave the actual messages intact for the checkpoint's exact history comparison.
+  const approvals = gateAnswers(messages);
+  const turns = messages.filter(({ role }) => role !== 'system' && role !== 'developer').map(message => {
+    if (!approvals.has(message)) return message;
+    const content = allowed(text(message), 'Deny') ? DENIED
+      : 'This previous request is closed and grants no permission. Check the current state before acting.';
+    return { ...message, content };
+  });
   if (turns.length === 1) return text(turns[0]);
   const lines = turns.map(message => {
     if (message.role === 'tool') return `<tool_result id="${message.tool_call_id}">\n${text(message)}\n</tool_result>`;
@@ -580,11 +620,12 @@ class Run {
   }
 
   /** `claude` called a tool. Calls made together go to Mastra together. */
-  call(name: string, args: unknown, answer: Call['answer'], alone = false) {
-    const call: Call = { id: `call_${randomUUID()}`, name, args, sent: false, alone, answer };
+  call(name: string, args: unknown, answer: Call['answer'], gate = false) {
+    const id = `call_${gate ? 'gate' : 'mcp'}_${randomUUID()}`;
+    const call: Call = { id, name, args, sent: false, gate, answer };
     this.calls.push(call);
     // One timer per burst. A leftover timer from an earlier burst could split the next one.
-    if (alone) this.#pass();
+    if (gate) this.#pass();
     else if (!this.#batch) this.#collect();
     return call;
   }
@@ -596,7 +637,7 @@ class Run {
       this.#pass();
     };
     this.#batch = setTimeout(() => {
-      const group = this.calls.filter(call => !call.sent && !call.alone);
+      const group = this.calls.filter(call => !call.sent && !call.gate);
       if (group.length > 1) this.#batch = setTimeout(flush, EXTRA_BATCH_MS);
       else flush();
     }, SINGLE_MS);
@@ -611,7 +652,7 @@ class Run {
     const waiting = this.calls.filter(({ sent }) => !sent);
     if (!waiting.length || !this.#reply || this.#reply.done) return;
     // One question at a time, and never mixed with other calls: each answer belongs to one action.
-    const ask = waiting.find(({ alone }) => alone);
+    const ask = waiting.find(({ gate }) => gate);
     if (!ask && this.#batch) return;
     const fresh = ask ? [ask] : waiting;
     for (const call of fresh) call.sent = true;
@@ -646,8 +687,6 @@ type Chats = {
 
 /** The session's id, which starts the id of each of its chats. */
 const sessionOf = (thread: unknown) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=$|-)/.exec(typeof thread === 'string' ? thread : '')?.[0];
-/** Run.call uses call_ followed by a UUID. Other providers can also use the call_ prefix. */
-const BRIDGE_CALL = /^call_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 export class ClaudeCode {
   readonly #folder: string;
@@ -802,16 +841,12 @@ export class ClaudeCode {
     // Only starting a process needs the project's folders. A running process keeps its original scope.
     // Requests without tools are Mastra's own, such as naming a chat. They stay locked.
     const full = model.endsWith(FULL) && !!request.tools?.length;
-    // A new worker cannot accept the previous one's pending tool answers. If Mastra also
-    // queued owner messages, keep those and neutralize only the unfinished exchange.
-    if (full && results.size) {
+    // An answer for a dead gate cannot start work by itself. Queued messages can.
+    if (results.size && !since.length) {
       const last = messages.map(message => message.role).lastIndexOf('assistant');
-      const orphan = (message: Message, i: number) => i > last && message.role === 'tool' && BRIDGE_CALL.test(message.tool_call_id ?? '');
-      if (messages.some(orphan)) {
-        if (!since.length) return new Reply(res, model, stream).fail('The Claude Code run that requested this tool result has ended. Send a new message to continue.');
-        const content = 'The previous run ended. This result is unavailable and grants no permission. Check the current state before acting.';
-        request = { ...request, messages: messages.map((message, i) => orphan(message, i) ? { ...message, content } : message) };
-      }
+      const approvals = gateAnswers(messages);
+      if (messages.slice(last + 1).some(message => approvals.has(message)))
+        return new Reply(res, model, stream).fail('The Claude Code run that requested this tool result has ended. Send a new message to continue.');
     }
     const session = sessionOf(thread);
     const copies = full && session ? new CopyUse(session) : undefined;
