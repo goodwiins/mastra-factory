@@ -47,6 +47,7 @@ let works = false;
 for await (const line of createInterface({ input: process.stdin })) {
   const { uuid, message } = JSON.parse(line);
   say({ type: 'user', isReplay: true, uuid, message });
+  if (message.content.includes('leave-without-answer')) process.exit(0);
   if (!works) {
     works = true;
     tasks([{ task_id: 'a', task_type: 'local_bash', description: 'Runs the tests' }]);
@@ -110,6 +111,14 @@ await sleep(300);
 await thinking.chat.abort();
 ok('Stop also ends it while Claude thinks about a message', await until(() => !thinking.runs(), 3_000), thinking.words());
 
+const interrupted = await talk();
+interrupted.send('leave-without-answer');
+await until(() => interrupted.ends().length || interrupted.seen.some(e => e.type === 'failed'));
+const history = JSON.stringify(await interrupted.chat.thread.listActiveMessages());
+ok('the unanswered follow-up remains in the chat', history.includes('leave-without-answer'), history);
+ok('a clean exit without a new result surfaces a retryable failure',
+  /send it again/i.test(JSON.stringify(interrupted.seen)) && !interrupted.ends().some(e => e.reason === 'complete'),
+  interrupted.seen.slice(-4));
 
 console.log(bad ? `${bad} FAILED` : 'all passed');
 process.exit(bad ? 1 : 0);

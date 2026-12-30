@@ -271,6 +271,8 @@ class Run {
   open = false;
   /** Messages that Claude Code has not taken up yet. */
   readonly #unread = new Set<string>();
+  /** A quiet background exit can finish only the messages covered by this result. */
+  #completed?: () => void;
   /** Listens for messages of the owner while Claude Code only waits for work in the background, and gives what stops that. */
   listen?: (came: () => void) => () => void;
   /** Whether the chat's turn goes on, although Mastra closed its request. */
@@ -294,6 +296,7 @@ class Run {
   }
 
   constructor(
+    readonly model: string,
     readonly tools: Request['tools'] = [],
     /** Called when Claude Code has ended. With `kept`, the run itself stays, for the answer to its late question. */
     readonly closed: (kept?: boolean) => void,
@@ -303,6 +306,7 @@ class Run {
   /** Gives a message of the owner to a run that is at work. Claude Code reads it after the tool call it is in. */
   say(content: string) {
     const uuid = randomUUID();
+    this.#completed = undefined;
     this.#unread.add(uuid);
     this.#child!.stdin!.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', uuid })}\n`);
   }
@@ -320,9 +324,6 @@ class Run {
     let background: string[] = [];
     // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
     let worked = false;
-    // Set when Claude Code ended a turn that may not be its last: a message of the owner is still unread, and it answers that
-    // one next, or there was work in the background. A question that comes from there can only be asked in an open turn.
-    let last: (() => void) | undefined;
     createInterface({ input: child.stdout! }).on('line', line => {
       let event;
       try {
@@ -330,15 +331,16 @@ class Run {
       } catch {
         return;
       }
-      if (event.session_id) this.conversation = event.session_id;
-      if (event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
+      const nested = Boolean(event.parent_tool_use_id);
+      if (!nested && event.session_id) this.conversation = event.session_id;
+      if (!nested && event.type === 'user' && event.isReplay) this.#unread.delete(event.uuid);
       // Each such event has the whole list. What is `ambient` is not part of the work.
-      if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
+      if (!nested && event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks))
         background = event.tasks.filter((task: { ambient?: boolean }) => !task.ambient).map((task: { description?: string }) => String(task.description ?? '').split('\n')[0]!.slice(0, 160));
       if (background.length) worked = true;
       // Claude Code takes messages while such work goes on. After it, `claude` has to end by itself, and does when it can get no more.
       else if (this.#idle && !this.next) this.#close();
-      if (event.type === 'stream_event' && !event.parent_tool_use_id) this.#busy();
+      if (event.type === 'stream_event' && !nested) this.#busy();
       if (event.type === 'assistant') {
         for (const part of event.message?.content ?? []) {
           if (part.type !== 'tool_use' || part.name.startsWith('mcp__mastra__')) continue;
@@ -349,8 +351,10 @@ class Run {
       }
       if (event.type === 'stream_event' && event.event.type === 'content_block_delta') {
         const { delta } = event.event;
-        if (delta.type === 'text_delta') this.said += delta.text;
-        if (delta.type === 'text_delta') this.#tell(reply => reply.write('content', delta.text));
+        if (delta.type === 'text_delta') {
+          if (!nested) this.said += delta.text;
+          this.#tell(reply => reply.write(nested ? 'reasoning_content' : 'content', delta.text));
+        }
         if (delta.type === 'thinking_delta') this.#tell(reply => reply.write('reasoning_content', delta.thinking));
       }
       // Second safeguard: a tool that ran without the gate having seen it means the gate is off.
@@ -364,7 +368,7 @@ class Run {
           return this.stop();
         }
       }
-      if (event.type !== 'result') return;
+      if (event.type !== 'result' || nested) return;
       const end = () => {
         this.#finished = true;
         if (!event.is_error) this.ended?.();
@@ -377,10 +381,13 @@ class Run {
             : reply.finish([], { prompt_tokens: read, completion_tokens: wrote, total_tokens: read + wrote }),
         );
       };
-      last = (this.#unread.size || worked) && !event.is_error ? end : undefined;
+      // An earlier answer may arrive while a later message is still queued. Its
+      // result cannot finish that message, even after Claude acknowledges it.
+      const more = (this.#unread.size || worked) && !event.is_error;
+      this.#completed = more && !this.#unread.size ? end : undefined;
       // Without more to read, `claude` ends by itself, after it answered what it has already been given.
-      if (!last || !(background.length || this.next)) this.#close();
-      if (!last) return end();
+      if (!more || !(background.length || this.next)) this.#close();
+      if (!more) return end();
       this.#idle = true;
       this.#hear();
       if (background.length) this.#tell(reply => reply.write('reasoning_content', `\nWaits for work in the background: ${background.join(', ')}\n`));
@@ -388,8 +395,10 @@ class Run {
     child.on('error', error => this.#tell(reply => reply.fail(`Claude Code did not start: ${error.message}`)));
     child.on('close', (code, signal) => {
       // A successful intermediate turn says nothing about a later background crash.
-      if (!this.#finished && code === 0 && last) last();
-      if (!this.#finished) this.#tell(reply => reply.fail(`Claude Code stopped (${signal ?? code}). ${errors.trim()}`));
+      if (!this.#finished && code === 0) this.#completed?.();
+      if (!this.#finished) this.#tell(reply => reply.fail(code === 0
+        ? 'Claude Code stopped before answering your latest message. Please send it again.'
+        : `Claude Code stopped (${signal ?? code}). ${errors.trim()}`));
       if (!this.calls.some(({ late }) => late)) return this.stop();
       // Its last words wait for Mastra's next request, which brings the end of the late question.
       this.#over = true;
@@ -450,6 +459,13 @@ class Run {
   #tell(what: (reply: Reply) => void) {
     if (this.#reply && !this.#reply.done) what(this.#reply);
     else this.#held.push(what);
+  }
+
+  /** Tool results and messages during background work go to the original process. */
+  continuing(res: ServerResponse, model: string, stream: boolean) {
+    const reply = new Reply(res, this.model, stream);
+    if (model !== this.model) reply.write('content', `This run still uses ${this.model}. The switch to ${model} can take effect after it finishes.\n\n`);
+    return reply;
   }
 
   /** Mastra opened a request: the first one, or one with tool results. */
@@ -664,7 +680,7 @@ export class ClaudeCode {
       // Attaching sends the calls that waited, so note first which ones these results are for.
       const answered = calls.filter(({ sent }) => sent);
       waiting.calls = calls.filter(({ sent }) => !sent);
-      const reply = new Reply(res, model, stream);
+      const reply = waiting.continuing(res, model, stream);
       const resultOf = (call: Call) => {
         const at = results.get(call.id);
         return at === undefined ? undefined : text(messages[at]);
@@ -684,7 +700,7 @@ export class ClaudeCode {
       // A request that was cut off comes again, with what this run already has in front.
       const known = going.given.length < since.length && going.given.every((words, i) => words === since[i]) ? going.given.length : 0;
       going.given = since;
-      going.attach(new Reply(res, model, stream));
+      going.attach(going.continuing(res, model, stream));
       going.say(since.slice(known).join('\n\n'));
       return;
     }
@@ -699,7 +715,8 @@ export class ClaudeCode {
     if (place && (!script || /['\n]/.test(script + this.#folder))) return reply.fail('The Allow or Deny check (hooks/gate.mjs) was not found, so Claude Code was not started.');
     // Two sessions of one card share its copy, but never work in it at the same time. What one left running in the
     // background counts too, also a command: it can still write files there, and it can be another agent.
-    if (place?.main && [...this.#runs.values()].some(other => other.working && other.session !== place.session && other.folders[0] === place.path)) {
+    const folders = new Set(place ? [place.path, ...place.others] : []);
+    if (place?.main && [...this.#runs.values()].some(other => other.working && other.session !== place.session && other.folders.some(path => folders.has(path)))) {
       return reply.fail("Another session of this card is working in the same copy. Wait until it is done. Or open its chat, and answer its question or press Stop while it works. Then send the message again.");
     }
     waiting?.stop();
@@ -708,7 +725,7 @@ export class ClaudeCode {
     const files = mkdtempSync(join(this.#folder, 'run-'));
     const plans = ['write_file', 'submit_plan'].every(name => request.tools?.some(tool => tool.function.name === name));
     const tools = full ? [...request.tools!.filter(tool => !COPY_TOOLS.test(tool.function.name)), ...(plans ? [WRITE_PLAN] : [])] : request.tools;
-    const run: Run = new Run(tools, kept => {
+    const run: Run = new Run(model, tools, kept => {
       if (!kept) this.#runs.delete(run.id);
       rmSync(files, { recursive: true, force: true });
     }, this.#gate.hold);
@@ -731,7 +748,7 @@ export class ClaudeCode {
     if (place) {
       run.chat = place.chat;
       run.offered = offered;
-      run.folders = [place.path, ...place.others];
+      run.folders = [...folders];
       run.mains = place.mains;
       run.main = place.main;
       run.given = since;

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,8 +18,8 @@ import { LibSQLFactoryStorage } from '@mastra/libsql';
 
 import { SweFactory } from './mastra/swe-factory.js';
 
-/** One factory with one project and one with two, as on the owner's Mac. The base branches differ on purpose. */
-const BASES = { alone: 'develop', first: 'main', second: 'develop' };
+/** The second factory gains another project while its original sessions still exist. */
+const BASES = { alone: 'develop', first: 'main', second: 'develop', third: 'main' };
 type Name = keyof typeof BASES;
 const NAMES = Object.keys(BASES) as Name[];
 
@@ -51,11 +51,11 @@ try {
   const control = sources.forIntegration('swe-factory');
 
   /** Starts the factory as the server does. Each start also looks for copies to remove. */
-  const start = async () => {
+  const start = async (addThird = false) => {
     const engine = new SweFactory({
       data,
-      factories: [{ name: 'One', projects: ['alone'] }, { name: 'Two', projects: ['first', 'second'] }],
-      folders: NAMES.map(name => ({ name, path: main(name), base: BASES[name] })),
+      factories: [{ name: 'One', projects: ['alone'] }, { name: 'Two', projects: addThird ? ['first', 'second', 'third'] : ['first', 'second'] }],
+      folders: NAMES.filter(name => addThird || name !== 'third').map(name => ({ name, path: main(name), base: BASES[name] })),
     });
     engine.routes({ runtime: { workItems: { listShared: async () => [] } }, storage: { projects, sourceControl: control } } as never);
     await engine.start();
@@ -74,6 +74,7 @@ try {
     control.sessions.create({ orgId, userId: who, sessionId: randomUUID(), ...links.get(name)!, branch, baseBranch: BASES[name] });
 
   for (const name of NAMES) {
+    if (name === 'third') continue;
     const [one, two] = [await session(name, `factory/${name}-1`), await session(name, `factory/${name}-2`)];
     const [a, b] = await Promise.all([engine.placesOf(one.sessionId), engine.placesOf(two.sessionId)]);
     assert.deepEqual([a[0]!.name, a[0]!.path, a[0]!.main], [name, copy(name, one), main(name)]);
@@ -110,7 +111,20 @@ try {
   renameSync(main('alone'), join(temp, 'moved'));
   const said: string[] = [];
   console.info = console.warn = (...what: unknown[]) => void said.push(what.map(String).join(' '));
-  await start();
+  const draft = join(copy('second', wide), 'draft.txt');
+  writeFileSync(draft, 'mine');
+  const expanded = await start(true);
+  const resumed = await expanded.placesOf(wide.sessionId);
+  assert.deepEqual(resumed.slice(0, 2), places);
+  assert.equal(resumed.length, 3);
+  assert.equal(resumed[2]!.path, copy('third', wide));
+  assert.equal(on(resumed[2]!.path), wide.branch);
+  assert.equal(readFileSync(draft, 'utf8'), 'mine');
+  // Branch claims span a single user's sessions. A second user can still share the card.
+  const reverse = await session('first', wide.branch, 'another reviewer');
+  const swapped = await expanded.placesOf(reverse.sessionId);
+  assert.deepEqual(swapped.map(p => p.path), [resumed[1]!.path, resumed[0]!.path, resumed[2]!.path]);
+  console.log('PASS an existing session gains the third copy, keeps its draft and shares the same copies with a different primary');
   // The projects are done in order, so `first` is done once `second` is.
   for (let wait = 0; wait < 200 && existsSync(copy('second', gone)); wait++) await sleep(50);
   assert(!existsSync(copy('second', gone)) && !existsSync(copy('first', gone)), said.join('\n'));
