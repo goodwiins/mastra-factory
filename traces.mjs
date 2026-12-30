@@ -7,12 +7,15 @@
  *
  * It only reads, also while the factory runs: it opens a copy of the trace file and removes the copy at the end.
  * It never prints what was said in a chat, only names, times and sizes.
- * With the `-my-mac` models the tools that Claude Code uses by itself are not in a trace.
+ * With the `-my-mac` models the tools that Claude Code uses by itself are not in the trace file. The steps
+ * of one trace show them from Claude Code's own logs under ~/.claude/projects (see `claude-log.mjs`).
  */
 import { constants, copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+
+import { claudeTools, place } from './claude-log.mjs';
 
 const root = import.meta.dirname;
 let data = join(root, '.data');
@@ -87,7 +90,7 @@ const steps = await ask(`
     epoch_ms(min(timestamp))::double as started, epoch_ms(max(timestamp))::double as seen,
     bool_or(eventType = 'end' or coalesce(isEvent, false)) as ended,
     bool_or(error is not null) as failed, max(outcome) filter (where eventType = 'end') as outcome,
-    max(resumedFromSpanId) as resumed, max(model) as model,
+    max(resumedFromSpanId) as resumed, max(model) as model, max(threadId) as thread,
     max(json_extract_string(requestContext, '$.controller.state.projectName')) as project,
     max(try_cast(json_extract_string(attributes, '$.usage.inputTokens') as double)) as input,
     max(try_cast(json_extract_string(attributes, '$.usage.outputTokens') as double)) as output
@@ -134,6 +137,29 @@ table(traces.map(summary));
 if (wanted) {
   // Preparing a chat takes dozens of tiny steps, and an answer arrives in many pieces.
   const small = step => ['processor_run', 'model_chunk'].includes(step.type) && !step.failed;
+  // With a `-my-mac` model, Claude Code runs its own tools. They are in its own log, not in the trace file.
+  let own;
+  if (steps.some(step => /-my-mac$/.test(step.model ?? ''))) {
+    const { traceId, started } = traces[0];
+    const chat = steps.find(step => step.thread)?.thread ?? '';
+    // The agent that keeps the memory of the chat can use the same model at the same time. It has a chat id of its own.
+    const mine = steps.filter(step => step.thread === chat);
+    const answers = mine.filter(step => step.type === 'model_generation' && /-my-mac$/.test(step.model ?? ''));
+    // The memory agent can work on after the chat's next run has begun, so the chat's own model steps say when this run ended.
+    let to = Math.max(...answers.map(step => step.seen));
+    // Nothing is written while the model thinks. When the last model step has not ended, the run goes on until now, or until
+    // the next trace of its chat. An earlier one that has not ended was cut off.
+    if (answers.at(-1)?.ended === false) {
+      const [next] = await ask(`
+        select epoch_ms(min(timestamp))::double as started from span_events
+        where threadId = '${chat.replaceAll("'", "''")}' and traceId <> '${traceId}'
+        group by traceId having epoch_ms(min(timestamp)) > ${started} order by 1 limit 1`);
+      to = Math.min(Date.now(), next?.started ?? Infinity);
+    }
+    own = claudeTools({ chat, from: started, to });
+    steps.push(...place(own.calls, mine));
+    steps.sort((one, other) => one.started - other.started);
+  }
   const byId = new Map(steps.map(step => [step.id, step]));
   const under = Map.groupBy(steps, step => (byId.has(step.parent) ? step.parent : null));
   let hidden = 0;
@@ -145,6 +171,7 @@ if (wanted) {
   };
   for (const step of under.get(null) ?? []) show(step, 0);
   if (hidden) console.log(`\n${hidden} small steps are not shown.`);
+  if (own) console.log(`${hidden ? '' : '\n'}${own.found ? `${own.calls.length} steps are from Claude Code's own log: its own tools, which are not in the trace file.` : "No log of Claude Code was found under this chat's name, so its own tools are not shown."}`);
 } else {
   console.log(`\nThe trace file has ${megabytes} MB. For the steps of one trace: node traces.mjs ${traces[0].traceId.slice(0, 8)}`);
 }
