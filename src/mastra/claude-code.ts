@@ -41,7 +41,7 @@ const NAME = 'Claude Code';
 /** `main` is the project's real folder when `path` is the session's own copy of it, and `base` the branch that copy starts from. */
 export type Folder = {
   name: string; path: string; main?: string; base?: string; github?: string;
-  identity?: { orgId: string; userId: string; factoryProjectId: string | null; projectRepositoryId: string; branch: string };
+  identity?: { orgId: string; userId: string; factoryProjectId: string | null; projectRepositoryId: string; branch: string; checkout: string };
 };
 type Projects = (session: string, use: CopyUse) => Promise<Folder[]>;
 type Place = Folder & { chat: string; session: string; others: Folder[]; mains: string[] };
@@ -855,7 +855,7 @@ export class ClaudeCode {
       const place = copies && await this.#place(thread, copies);
       if (res.destroyed) return;
       const folders = place ? [place.path, ...place.others.map(other => other.path)] : [];
-      // Worktrees are already reserved by copiesFor. Also protect providers
+      // Worktrees are already reserved during preparation. Also protect providers
       // that return prepared folders directly.
       if (place?.main) copies?.reserve(folders);
       const reply = new Reply(res, model, stream, messages);

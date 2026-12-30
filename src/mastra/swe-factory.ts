@@ -26,7 +26,7 @@ import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js'
 import { Merger, mergeMode, mergeSetting } from './merge.js';
 import { LocalReviews, ReviewBoardEngine, selectedSources } from './review.js';
 import type { CopyUse } from './copy-use.js';
-import { copiesFor, sweep } from './worktree.js';
+import { copiesWithCheckouts, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
@@ -368,11 +368,11 @@ export class SweFactory implements FactoryIntegration {
     const found = await this.#repositoriesOf(sessionId);
     if (!found) return [];
     const { repositories, session: { orgId, userId, factoryProjectId, branch } } = found;
-    const paths = await copiesFor(repositories.map(({ project }) => project), { id: sessionId, branch }, realpathSync(this.#data), use);
+    const copies = await copiesWithCheckouts(repositories.map(({ project }) => project), { id: sessionId, branch }, realpathSync(this.#data), use);
     // Two sessions can share a copy. Bind recovery to the same records that selected it.
     return repositories.map(({ project, id }, i) => ({
-      ...project, path: paths[i], main: project.path,
-      identity: { orgId, userId, factoryProjectId, branch, projectRepositoryId: id },
+      ...project, path: copies[i].path, main: project.path,
+      identity: { orgId, userId, factoryProjectId, branch, projectRepositoryId: id, checkout: copies[i].checkout },
     }));
   }
 
