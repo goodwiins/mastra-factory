@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeCode } from './mastra/claude-code.js';
+import { CopyUse } from './mastra/copy-use.js';
 import { copiesFor } from './mastra/worktree.js';
 
 const data = mkdtempSync(join(tmpdir(), 'factory-session-'));
@@ -21,7 +22,7 @@ await new Promise<void>(resolve => free.close(() => resolve()));
 const port = address.port;
 
 writeFileSync(claude, `#!${process.execPath}
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const model = process.argv[process.argv.indexOf('--model') + 1];
 const emit = event => console.log(JSON.stringify(event));
@@ -34,6 +35,16 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (value === 'unread') break;
   emit({ ...message, isReplay: true });
   if (value === 'unfinished') break;
+  if (value === 'stopping' || value === 'stubborn') {
+    process.on('SIGTERM', () => {
+      if (value === 'stopping') result();
+      writeFileSync('signalled', '');
+    });
+    writeFileSync('ready', String(process.pid));
+    setTimeout(() => process.exit(1), 15_000);
+    setInterval(() => { if (existsSync('exit-now')) process.exit(0); }, 10);
+    continue;
+  }
   if (value === 'begin' || value === 'quiet') {
     tasks([{ description: 'tests' }]);
     text('started on ' + model);
@@ -66,11 +77,11 @@ function session(...names: string[]) {
   return id;
 }
 
-async function send(thread: string, content: string, model = 'sonnet-my-mac', stream = false) {
+async function send(thread: string, content: string, model = 'sonnet-my-mac', stream = false, signal = AbortSignal.timeout(10_000)) {
   const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer ' + key, 'x-thread-id': thread },
     body: JSON.stringify({ model, stream, messages: [{ role: 'user', content }], tools: [{ function: { name: 'list_cards' } }] }),
-    signal: AbortSignal.timeout(10_000),
+    signal,
   });
   const body = await res.text();
   const events = stream ? body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))) : [JSON.parse(body)];
@@ -101,6 +112,11 @@ const git = (path: string, ...args: string[]) => execFileSync('/usr/bin/git', ['
   '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
 const skill = '.claude/skills/demo/SKILL.md';
 let beforeLaunch: (() => Promise<void>) | undefined;
+const cancelled = new Set<string>();
+async function waitFor(ready: () => boolean) {
+  for (let i = 0; !ready() && i < 600; i++) await delay(10);
+  assert(ready(), String(ready));
+}
 try {
   await new ClaudeCode({
     data, port, secret, gate: { claude },
@@ -113,7 +129,7 @@ try {
       return projects.map(({ name, path }, index) => ({ name, main: path, path: paths[index] }));
     },
     chats: {
-      status: async () => [], close: async () => false, runs: () => true,
+      status: async () => [], close: async () => false, runs: id => !cancelled.has(id),
       listen: (id, _thread, came) => { listeners.set(id, came); return () => { listeners.delete(id); }; },
     },
   }).start();
@@ -132,6 +148,44 @@ try {
   check('same model continues without a notice', finished.words === 'answered on sonnet', finished);
   const released = await send(other, 'hello');
   check('completed worker releases the copies', released.words === 'answered on sonnet', released);
+
+  // Close the HTTP request as Stop does. Even a result during shutdown cannot
+  // let another worker into either folder before the first one has exited.
+  for (const name of ['stopping', 'stubborn']) {
+    const folder = join(data, name), id = session(name, 'shared'), contender = session('shared');
+    const controller = new AbortController();
+    const request = send(id, name, undefined, false, controller.signal).catch(error => error.name);
+    try {
+      await waitFor(() => existsSync(join(folder, 'ready')));
+      cancelled.add(id);
+      controller.abort();
+      assert.equal(await request, 'AbortError');
+      await waitFor(() => existsSync(join(folder, 'signalled')));
+      const pid = Number(readFileSync(join(folder, 'ready'), 'utf8'));
+      const denied = await send(contender, 'hello');
+      check(`a ${name} worker keeps both copies until exit`, denied.status === 502 && /Another session/.test(denied.error)
+        && CopyUse.busy([folder]), denied);
+      if (name === 'stopping') writeFileSync(join(folder, 'exit-now'), '');
+      await waitFor(() => !CopyUse.busy([folder, join(data, 'shared')]));
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      assert.equal((await send(contender, 'retry')).finish, 'stop');
+    } finally {
+      controller.abort();
+      writeFileSync(join(folder, 'exit-now'), '');
+    }
+  }
+
+  // An invalid folder throws synchronously in spawn. A missing folder
+  // returns a child which then emits error and close.
+  const invalid = session('shared'), missing = session('missing', 'shared');
+  folders.set(invalid, ['bad\0path', 'shared']);
+  rmSync(join(data, 'missing'), { recursive: true });
+  assert.equal((await send(invalid, 'hello')).status, 400);
+  assert(!CopyUse.busy([join(data, 'shared')]));
+  assert.match((await send(missing, 'hello')).error, /did not start/);
+  await waitFor(() => !CopyUse.busy([join(data, 'shared')]));
+  assert.equal((await send(session('shared'), 'retry')).finish, 'stop');
+  console.log('PASS launch errors with and without a child release the copies');
 
   // A rejected start used to refresh files and append its id to the active
   // worker's Git records before the bridge noticed that it was busy.

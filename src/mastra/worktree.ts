@@ -6,7 +6,7 @@
  * used: a card has one copy, also when it has two sessions. Nothing here forces, downloads or deletes a branch.
  */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
@@ -96,12 +96,29 @@ function collect(files: Map<string, string>, name: string, path: string, parents
 
 const stamp = (path: string) => createHash('sha256').update(String(lstatSync(path).mode)).update(readFileSync(path)).digest('hex');
 
+// During a refresh, a destination may still have the old stamp or already
+// have the new one. A different stamp belongs to the session in either case.
+type CarryStamp = string | [before: string | null, after: string];
+
+function replaceFile(from: string, to: string, expected: string) {
+  // Stage beside the destination so even a failed copy leaves a whole file.
+  const staged = join(dirname(to), '.factory-carry-' + randomUUID());
+  try {
+    cpSync(from, staged);
+    if (stamp(staged) !== expected) throw new Error(`${from} changed while it was being copied. Try again.`);
+    renameSync(staged, to);
+  } finally {
+    rmSync(staged, { force: true });
+  }
+}
+
 async function carry(main: string, copy: string, record: string, owned: boolean) {
   const ignored = (await git(main, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...CARRY)).split('\0').filter(Boolean);
   const sources = new Map<string, string>();
   for (const name of ignored) collect(sources, name, join(main, name));
   const before = existsSync(record) ? readFileSync(record, 'utf8') : undefined;
-  const previous = new Map<string, string>(JSON.parse(before ?? '[]')), next = new Map<string, string>();
+  const previous = new Map<string, CarryStamp>(JSON.parse(before ?? '[]')), next = new Map<string, CarryStamp>();
+  const changes: (() => void)[] = [];
   const names = [...new Set([...sources.keys(), ...previous.keys()])].filter(name =>
     name.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git') &&
     CARRY.some(root => name === root || name.startsWith(root + '/')));
@@ -109,6 +126,7 @@ async function carry(main: string, copy: string, record: string, owned: boolean)
   for (const name of await ignoredIn(copy, names)) {
     const from = sources.get(name), to = join(copy, name), old = previous.get(name);
     const entry = lstatSync(to, { throwIfNoEntry: false });
+    let actual: string | null = null;
     if (entry) {
       if (!old) {
         // Migrate only on the first resume of our own pre-manifest copy. An
@@ -123,20 +141,35 @@ async function carry(main: string, copy: string, record: string, owned: boolean)
         // Replace a link back into the owner's files, but leave the session's own links alone.
         const target = existsSync(to) && realpathSync(to);
         if (!from || !target || !target.startsWith(main + sep) || target.startsWith(copy + sep)) continue;
-        rmSync(to);
-      } else if (!entry.isFile() || stamp(to) !== old) continue; // The session edited it.
-      else if (!from) rmSync(to);
+      } else {
+        if (!entry.isFile()) continue;
+        actual = stamp(to);
+        if (Array.isArray(old) ? !old.includes(actual) : old !== actual) continue;
+        if (!from) {
+          next.set(name, actual);
+          changes.push(() => { rmSync(to); next.delete(name); });
+        }
+      }
     }
     if (!from) continue;
     const current = stamp(from);
-    if (!entry?.isFile() || old !== current) cpSync(from, to);
-    next.set(name, current);
+    if (actual === current) next.set(name, current);
+    else {
+      next.set(name, [actual, current]);
+      changes.push(() => { replaceFile(from, to, current); next.set(name, current); });
+    }
   }
-  const after = JSON.stringify([...next]);
-  if (before !== after) {
-    writeFileSync(record + '.new', after, { mode: 0o600 });
+  const save = (contents: string) => {
+    writeFileSync(record + '.new', contents, { mode: 0o600 });
     renameSync(record + '.new', record);
-  }
+  };
+  // Record both possible versions before changing any file. A retry uses
+  // the version actually on disk, even if the source has since changed again.
+  const planned = JSON.stringify([...next]);
+  if (before !== planned) save(planned);
+  if (!changes.length) return;
+  for (const change of changes) change();
+  save(JSON.stringify([...next]));
 }
 
 /** Reuse the sandbox's choice of the newer download or origin. Import only

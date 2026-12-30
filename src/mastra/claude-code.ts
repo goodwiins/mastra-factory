@@ -249,6 +249,8 @@ class Run {
   #timer?: NodeJS.Timeout;
   #batch?: NodeJS.Timeout;
   #child?: ChildProcess;
+  #killTimer?: NodeJS.Timeout;
+  #stopped = false;
   #limit?: NodeJS.Timeout;
   #beat = setInterval(() => this.#reply?.beat(), 15_000);
   /** The words of the answer, and Claude Code's own name for the conversation. */
@@ -311,11 +313,23 @@ class Run {
     this.#child!.stdin!.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', uuid })}\n`);
   }
 
+  #releaseCopies() {
+    this.copies?.release();
+    this.copies = undefined;
+  }
+
   /** With `open`, `claude` must have been started to read messages as JSON lines. */
   start(child: ChildProcess, input: string, open = false) {
     this.#child = child;
     this.open = open;
     let errors = '';
+    // Stop removes the run from the bridge immediately, but the worker can
+    // still write until it exits. A failed spawn also emits close after error.
+    child.once('close', () => {
+      clearTimeout(this.#killTimer);
+      this.#child = undefined;
+      this.#releaseCopies();
+    });
     child.stderr!.on('data', data => (errors = (errors + data).slice(-2000)));
     child.stdin!.on('error', () => {});
     if (open) this.say(input);
@@ -325,6 +339,8 @@ class Run {
     // Stays true: work that ended just before a turn did still gets a turn of its own, and no event tells that beforehand.
     let worked = false;
     createInterface({ input: child.stdout! }).on('line', line => {
+      // A result flushed during shutdown must not release a live worker's copies.
+      if (this.#killTimer) return;
       let event;
       try {
         event = JSON.parse(line);
@@ -371,7 +387,7 @@ class Run {
       if (event.type !== 'result' || nested) return;
       const end = () => {
         this.#finished = true;
-        this.copies?.release();
+        this.#releaseCopies();
         if (!event.is_error) this.ended?.();
         const { usage = {} } = event;
         const read = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens || 0;
@@ -419,7 +435,17 @@ class Run {
       reply.write('content', '\n\nClaude Code was stopped here, because the question above stayed open for too long.');
       reply.finish([]);
     });
-    this.#child?.kill();
+    this.#terminate();
+  }
+
+  #terminate() {
+    const child = this.#child;
+    if (!child || this.#killTimer) return;
+    this.#completed = undefined;
+    this.#killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 2_000).unref();
+    child.kill();
   }
 
   /** `claude` gets no more messages. It ends when it has answered them and its work in the background is over. */
@@ -534,13 +560,16 @@ class Run {
   }
 
   stop() {
+    if (this.#stopped) return;
+    this.#stopped = true;
     this.#busy();
     this.open = false;
     clearTimeout(this.#limit);
     clearTimeout(this.#timer);
     clearTimeout(this.#batch);
     clearInterval(this.#beat);
-    this.#child?.kill();
+    if (this.#child) this.#terminate();
+    else this.#releaseCopies(); // Launch can throw before start gets a child.
     for (const call of this.calls.splice(0)) call.answer('Stopped.');
     this.closed();
   }
@@ -729,7 +758,6 @@ export class ClaudeCode {
       const plans = ['write_file', 'submit_plan'].every(name => request.tools?.some(tool => tool.function.name === name));
       const tools = full ? [...request.tools!.filter(tool => !COPY_TOOLS.test(tool.function.name)), ...(plans ? [WRITE_PLAN] : [])] : request.tools;
       const run: Run = new Run(model, tools, kept => {
-        copies?.release();
         if (!kept) this.#runs.delete(run.id);
         rmSync(files, { recursive: true, force: true });
       }, this.#gate.hold);

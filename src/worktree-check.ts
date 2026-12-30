@@ -1,7 +1,8 @@
 /** Checks the copy of a project that each `-my-mac` session gets. Everything is made up. No network, no `claude`. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { CopyUse } from './mastra/copy-use.js';
@@ -132,6 +133,64 @@ try {
   assert.equal(readFileSync(skill(one, 'mine.md'), 'utf8'), 'session original');
   assert.equal(readFileSync(skill(one, 'kept.md'), 'utf8'), 'first');
   console.log('PASS removed skills disappear on resume while local edits, new files and tracked files stay');
+
+  // Fail after the first refresh has reached disk. A retry must recognize
+  // both the new version of the first file and the old version of the second.
+  const files = ['a.md', 'b.md', 'c.md'];
+  const version = (value: string) => files.forEach(name => writeFileSync(skill(main, name), value));
+  const contents = () => files.map(name => readFileSync(skill(one, name), 'utf8'));
+  version('v1');
+  await sync();
+  version('v2');
+  const copy = fs.cpSync;
+  try {
+    fs.cpSync = (from, to, options) => {
+      if (from === skill(main, 'b.md')) throw new Error('Interrupted refresh');
+      copy(from, to, options);
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(sync(), /Interrupted refresh/);
+  } finally {
+    fs.cpSync = copy;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(contents(), ['v2', 'v1', 'v1']);
+  writeFileSync(skill(one, 'c.md'), 'session edit');
+  await sync();
+  version('v3');
+  await sync();
+  assert.deepEqual(contents(), ['v3', 'v3', 'session edit']);
+
+  // Lose the final manifest write after a new file has landed. Before retry
+  // the owner updates one file and removes another, and the session edits a third.
+  const added = 'new.md';
+  writeFileSync(skill(main, added), 'new');
+  version('v4');
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (String(to).endsWith('/factory-carried.json') && existsSync(skill(one, added))) throw new Error('Interrupted save');
+      rename(from, to);
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(sync(), /Interrupted save/);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(contents(), ['v4', 'v4', 'session edit']);
+  writeFileSync(skill(one, 'b.md'), 'keep me');
+  rmSync(skill(main, added));
+  version('v5');
+  await sync();
+  assert.deepEqual(contents(), ['v5', 'keep me', 'session edit']);
+  assert(!existsSync(skill(one, added)));
+  for (const name of files) rmSync(skill(main, name));
+  await sync();
+  assert(!existsSync(skill(one, 'a.md')));
+  assert.equal(readFileSync(skill(one, 'b.md'), 'utf8'), 'keep me');
+  assert.equal(readFileSync(skill(one, 'c.md'), 'utf8'), 'session edit');
+  console.log('PASS an interrupted refresh recovers completed copies and preserves session edits');
 
   assert.equal(await copyFor(project, { id: id(3), branch: 'factory/item-1' }), one);
   const older = join(main, '.worktrees/card');
