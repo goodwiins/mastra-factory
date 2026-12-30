@@ -11,6 +11,9 @@ import { DatabaseSync } from 'node:sqlite';
 
 import type { FactoryBoardEngineContext } from '@mastra/factory';
 import type { FactoryIntegration, IntegrationContext } from '@mastra/factory/integrations/base';
+import { resolveSessionRepositories } from '@mastra/factory/session/environment-repositories';
+import { resolveWorkItemRepository } from '@mastra/factory/session/work-item-repository';
+import type { Card } from '@mastra/factory/storage/domains/work-items/base';
 
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
@@ -21,7 +24,7 @@ import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
 import { Merger, mergeMode, mergeSetting } from './merge.js';
-import { LocalReviews, ReviewBoardEngine } from './review.js';
+import { LocalReviews, ReviewBoardEngine, selectedSources } from './review.js';
 import { copyFor, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
@@ -207,7 +210,7 @@ export class SweFactory implements FactoryIntegration {
   boardEngine(context: FactoryBoardEngineContext) {
     const engine = new ReviewBoardEngine(context, {
       lend: (name, { number, headSha }) => this.lendForReview(name, number, headSha),
-      projectOf: sessionId => this.reviewProject(sessionId),
+      projectsOf: (sessionId, card) => this.reviewProjects(sessionId, card),
       find: openPullRequest,
       closed: closedForReplacement,
     });
@@ -306,31 +309,54 @@ export class SweFactory implements FactoryIntegration {
     return { session, project: project && { ...project, base: session.baseBranch || project.base } };
   }
 
-  async reviewProject(sessionId: string) {
-    const current = await this.#sessionProject(sessionId);
-    if (!current?.project) return;
-    const { session, project } = current;
-    const pushed = await this.#control.sessionRepositories.listBySession({ sessionId });
-    const recorded = pushed.find(row => row.projectRepositoryId === session.projectRepositoryId && row.branch === session.branch);
-    return { ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId };
+  /** Resolve the same links and pinned branches for the worker and PR discovery.
+   * An existing chat always keeps its own link first, even after a reorder. */
+  async #repositoriesOf(sessionId: string) {
+    const session = await this.#control.sessions.getBySessionId(sessionId);
+    if (!session?.factoryProjectId || !session.projectRepositoryId) return;
+    const links = await resolveSessionRepositories({ sourceControl: this.#control, session });
+    const own = links.find(({ link }) => link.id === session.projectRepositoryId);
+    if (!own) return;
+    const profiles = this.projects();
+    const repositories = [own, ...links.filter(other => other !== own)].flatMap(entry => {
+      const { link, repository } = entry;
+      const profile = profiles.find(({ name }) => name === repository.externalId);
+      if (!profile) return [];
+      const base = (entry === own && session.baseBranch) || link.branch || profile.base;
+      return [{ id: link.id, slug: repository.slug, project: { ...profile, base } }];
+    });
+    if (repositories[0]?.id !== session.projectRepositoryId) return;
+    return { session, repositories };
+  }
+
+  /** The card's target, or all eligible repositories when the builder used git and gh directly. */
+  async reviewProjects(sessionId: string, card: Card) {
+    const found = await this.#repositoriesOf(sessionId);
+    if (!found || found.session.orgId !== card.orgId || found.session.factoryProjectId !== card.factoryProjectId) return [];
+    const { session, repositories } = found;
+    const intake = typeof card.workItem.metadata?.linearProjectId === 'string' && await this.#context?.storage.intake?.getConfig({
+      orgId: card.orgId, integrationIds: ['linear'],
+    });
+    const target = await resolveWorkItemRepository({
+      sourceControl: this.#control, orgId: card.orgId, factoryProjectId: card.factoryProjectId, item: card,
+      linearRepositoryMap: intake ? intake.linear?.repositoryByLinearProject : undefined,
+    });
+    if (target.status === 'unlinked') return [];
+    const published = (await this.#control.sessionRepositories.listBySession({ sessionId }))
+      .filter(row => row.branch === session.branch && row.changeRequestId);
+    const recordedOnly = target.status === 'ambiguous' && published.length && !selectedSources(card).length;
+    return repositories.flatMap(({ id, slug, project }) => {
+      if (target.status === 'resolved' && id !== target.projectRepositoryId) return [];
+      const recorded = published.find(row => row.projectRepositoryId === id);
+      if (recordedOnly && !recorded) return [];
+      return [{ ...project, branch: session.branch, changeRequestId: recorded?.changeRequestId,
+        choice: target.status === 'ambiguous' ? slug : undefined }];
+    });
   }
 
   /** The real folders of a chat: its own project first, then the factory's other pre-cloned ones. */
   async projectsOf(sessionId: string): Promise<Profile[]> {
-    const session = await this.#control.sessions.getBySessionId(sessionId);
-    if (!session?.factoryProjectId) return [];
-    const { orgId, factoryProjectId, projectRepositoryId } = session;
-    const links = await this.#control.projectRepositories.listByProject({ orgId, factoryProjectId });
-    const own = links.filter(({ id }) => id === projectRepositoryId);
-    const found: Profile[] = [];
-    for (const { repositoryId } of own.concat(links.filter(link => link.inEnvironment && !own.includes(link)))) {
-      const repository = await this.#control.repositories.get({ orgId, id: repositoryId });
-      const project = this.projects().find(({ name }) => name === repository?.externalId);
-      // Never go on in another project's folder when the chat's own one is not here.
-      if (!project && !found.length) return [];
-      if (project) found.push(project);
-    }
-    return found;
+    return (await this.#repositoriesOf(sessionId))?.repositories.map(({ project }) => project) ?? [];
   }
 
   /**

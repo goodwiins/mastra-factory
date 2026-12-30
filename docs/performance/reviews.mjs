@@ -15,7 +15,7 @@ function reviewFixture(dirs) {
   const header = file.slice(0,start);
   const setup = file.slice(start,end).replace('find, wait: 1','find')
     .replace('const [first, second, third]', 'const [_, second, third]')
-    .replace('{ lend, projectOf:', '{ lend: local.lend, projectOf:');
+    .replace('{ lend, projectsOf:', '{ lend: local.lend, projectsOf:');
   assert(setup.includes('lend: local.lend') && !setup.includes('wait: 1') && setup.includes('await duringLookup?.(branch)'));
   return header + 'export async function fixture(local, first){\n' + setup + `
     return {

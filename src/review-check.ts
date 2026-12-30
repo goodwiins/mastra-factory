@@ -14,6 +14,7 @@ import { createBoardRegistry } from '@mastra/factory/boards';
 import { recordPhaseOutcome } from '@mastra/factory/rules/outcome-writer';
 import { FactoryTransitionService } from '@mastra/factory/rules/transition-service';
 import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
+import { repositoryChosenByRun, resolveRunRepository } from '@mastra/factory/session/work-item-repository';
 import { FactoryProjectsStorage } from '@mastra/factory/storage/domains/projects/base';
 import { SourceControlStorage } from '@mastra/factory/storage/domains/source-control/base';
 import { WorkItemsStorage } from '@mastra/factory/storage/domains/work-items/base';
@@ -76,10 +77,14 @@ let working = false;
 let duringRunCheck: (() => Promise<void>) | undefined;
 const inFlight = async () => { await duringRunCheck?.(); return working; };
 const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
-const integration = new SweFactory({ data, folders: [{ name: 'sample', github: GITHUB, base: 'develop', path: data }] });
+const integration = new SweFactory({ data, folders: [
+  { name: 'sample', github: GITHUB, base: 'develop', path: data },
+  { name: 'app', github: 'made-up/app', base: 'main', path: data },
+  { name: 'extra', github: 'made-up/extra', base: 'main', path: data },
+] });
 integration.routes({ storage: { sourceControl: control } } as never);
 let previous: object | null = null;
-const engine = new ReviewBoardEngine(context, { lend, projectOf: id => integration.reviewProject(id),
+const engine = new ReviewBoardEngine(context, { lend, projectsOf: (id, card) => integration.reviewProjects(id, card),
   closed: (github, number, replacement) => closedForReplacement(github, number, replacement,
     async (source, path) => source === GITHUB && path === 'pulls/41' ? previous : null),
   find, wait: 1 });
@@ -88,17 +93,20 @@ const plain = new DispatcherBoardEngine(context);
 const reviews = new LocalReviews(data);
 const published: string[] = [];
 const versionControl = new Proxy({
-  getRepositoryTarget: async () => ({ connection: { type: 'oauth', accessToken: 'local' }, sourceId: GITHUB }),
-  getPullRequest: async () => ({ id: '7', author: 'owner', state: 'open', headSha: rows[0].head.sha, headBranch: BRANCH }),
+  getRepositoryTarget: integration.versionControl.getRepositoryTarget,
+  getPullRequest: async ({ pullRequestId }: { pullRequestId: string }) => {
+    const pr = rows.find(one => String(one.number) === pullRequestId);
+    return pr && { id: pullRequestId, author: 'owner', state: 'open', headSha: pr.head.sha, headBranch: pr.head.ref };
+  },
   isFactoryAuthor: async ({ login }: { login: string }) => login === 'owner',
   createReview: async (input: any) => reviews.create(input),
 } as Record<string, unknown>, { get: (known, name: string) => known[name] ?? (() => (published.push(name), undefined)) });
 
 let count = 0;
 /** A chat that works on the card in a phase, as Mastra starts one. */
-const start = async (cardId: string, role: string, branch: string) => {
+const start = async (cardId: string, role: string, branch: string, project = link) => {
   const kickoffKey = `session-${++count}`;
-  const { sessionId } = await control.sessions.create({ sessionId: kickoffKey, projectRepositoryId: link.id, factoryProjectId, orgId, userId, branch, baseBranch: 'main' });
+  const { sessionId } = await control.sessions.create({ sessionId: kickoffKey, projectRepositoryId: project.id, factoryProjectId, orgId, userId, branch, baseBranch: project.branch || 'main' });
   const card = (await cards.get({ orgId, id: cardId }))!;
   const { binding } = await cards.prepareRunStart({
     orgId, userId, factoryProjectId, role, workItem: { id: cardId, input: { title: card.title } },
@@ -130,12 +138,20 @@ const report = async (id: string, chat: Chat, key: string, result: { reason: str
 const end = (chat: Chat, by = engine as DispatcherBoardEngine) => by.runEnded(chat.binding, by).then(moved => (moved ? 'moved' : 'stays'), error => String(error.message));
 /** The agent calls Mastra's review tool, and its run ends. */
 const review = async (id: string, event: string, body: string) => {
-  const chat = await start(id, 'review', `factory/pr-7-${count}`);
+  const item = await at(id);
+  const number = String(item.metadata?.openPullRequestNumber);
+  const target = await resolveRunRepository({ sourceControl: control, orgId, factoryProjectId, item });
+  if (target.status !== 'resolved') return target.status;
+  const project = await control.projectRepositories.get({ orgId, id: target.projectRepositoryId });
+  const chat = await start(id, 'review', `factory/pr-${number}-${count}`, project!);
   const requestContext = new RequestContext();
   requestContext.set('user', { id: userId, organizationId: orgId, workosId: userId } as never);
   requestContext.set('controller', { sessionId: chat.sessionId, getState: () => ({}) } as never);
-  const tools: any = await createSourceControlTools({ requestContext, providers: [{ id: 'swe-factory', storage: control, versionControl: versionControl as never }], audit: { record: async () => {} } as never });
-  const said = await tools.source_control_review_change_request.execute({ changeRequestId: '7', event, body, reason: body.split('\n')[0] });
+  const tools: any = await createSourceControlTools({
+    requestContext, providers: [{ id: 'swe-factory', storage: control, versionControl: versionControl as never }], audit: { record: async () => {} } as never,
+    workItem: { reviewedChangeRequestId: async () => number } as never,
+  });
+  const said = await tools.source_control_review_change_request.execute({ changeRequestId: number, event, body, reason: body.split('\n')[0] });
   const result: any = readExitResult('source_control_review_change_request', 'success', said);
   if (result?.factoryExit !== 'outcome') return JSON.stringify(said);
   return report(id, chat, result.outcome, { reason: result.reason, details: result.details, headSha: result.headSha });
@@ -535,6 +551,79 @@ for (const damaged of ['[', '{}', '[null]', '[{"state":"approved"}]']) {
   writeFileSync(join(data, 'reviews', 'made-up__sample-8.json'), damaged);
   ok('one damaged review does not hide healthy PRs', reviews.approved().map(one => one.pullRequestId).join() === '7');
 }
+
+// The Mac worker can open a draft with gh from any copy. Its session stays
+// filed under the first repository, even if the PR belongs to the third one.
+const connect = async (name: string, branch: string) => {
+  const repo = await control.repositories.upsert({ orgId, input: {
+    installationId: installation.id, externalId: name, slug: 'this-mac/' + name, defaultBranch: 'main',
+  } });
+  return control.projectRepositories.link({ orgId, connectionId: connection.id, repositoryId: repo.id, branch });
+};
+await connect('app', 'main');
+const extra = await connect('extra', 'release');
+const locations: string[] = [], borrowed: string[] = [];
+const otherBranch = 'factory/on-third';
+const byBranch = new Map([[otherBranch, 81], ['factory/two-repos', 82], ['factory/chosen', 83], ['factory/retry-extra', 84]]);
+let offline = true;
+const wide = new ReviewBoardEngine(context, { lend: async name => { borrowed.push(name); },
+  projectsOf: (id, card) => integration.reviewProjects(id, card), wait: 1, closed: async () => false,
+  find: async (github, branch, base) => {
+    const number = byBranch.get(branch);
+    if (!number) return;
+    locations.push(github);
+    if (github === 'made-up/app' && number === 84 && offline) throw new Error('Unavailable');
+    if (github === GITHUB && (number === 82 || number === 83)) return pickOpen([row(number, branch, second)], branch, base);
+    if (github !== 'made-up/extra') return;
+    return pickOpen([row(number, branch, first, {
+      html_url: `https://github.invalid/made-up/extra/pull/${number}`,
+      base: { ref: 'release', repo: { id: 81 } }, head: { ref: branch, sha: first, repo: { id: 81 } },
+    })], branch, base);
+  },
+});
+const extraCard = await newCard('Uses a third repository', otherBranch);
+const routed = await report(extraCard.id, extraCard, 'review', { reason: 'Ready in extra.' }, wide);
+const routedCard = await at(extraCard.id);
+const resolved = await resolveRunRepository({ sourceControl: control, orgId, factoryProjectId, item: routedCard });
+ok('a PR in the third repository is attached and lent using its pinned base', routed === 'moved' &&
+  routedCard.metadata?.pullRequestHeadSha === first && borrowed.join() === 'extra', { routed, locations, borrowed });
+ok('Mastra starts Review in the chosen repository and can reuse the original builder',
+  resolved.status === 'resolved' && resolved.projectRepositoryId === extra.id && repositoryChosenByRun(routedCard, 'this-mac/extra') &&
+  (await control.sessions.getBySessionId(extraCard.sessionId))?.projectRepositoryId === link.id, resolved);
+rows = [row(81, otherBranch, first)];
+await review(extraCard.id, 'approve', 'Good.');
+const signed = reviews.approved().find(one => one.sourceId === 'made-up/extra' && one.pullRequestId === '81');
+ok('the bound review approves only that repository and its actual commit',
+  signed && await wide.approved('github:81:pull-request:81', signed.verdicts) === first &&
+  !(await wide.approved('github:11:pull-request:81', signed.verdicts)) && !published.length, signed);
+borrowed.length = 0;
+const tie = await newCard('Two repositories, same number', 'factory/two-repos');
+await report(tie.id, tie, 'review', { reason: 'Which repository?' }, wide);
+ok('two repositories with the same PR number and branch need a choice', !(await at(tie.id)).metadata?.openPullRequestNumber &&
+  (await at(tie.id)).stages[0] === 'execute' && !borrowed.length, borrowed);
+await cards.update({ orgId, id: tie.id, userId, expectedRevision: (await at(tie.id)).revision, patch: { metadata: { openPullRequestNumber: 82 } } });
+await end(tie, wide);
+ok('a PR number alone cannot choose a repository', (await at(tie.id)).stages[0] === 'execute' && !borrowed.length);
+await control.sessionRepositories.upsert({ sessionId: tie.sessionId, projectRepositoryId: extra.id, branch: 'factory/two-repos', changeRequestId: '82' });
+await end(tie, wide);
+ok('the publishing session identifies the repository as well as the PR number',
+  (await at(tie.id)).metadata?.repository === 'this-mac/extra' && borrowed.join() === 'extra', borrowed);
+
+borrowed.length = locations.length = 0;
+const chosen = await newCard('Owner choice', 'factory/chosen');
+await cards.update({ orgId, id: chosen.id, userId, expectedRevision: (await at(chosen.id)).revision, patch: { metadata: { repository: 'this-mac/extra' } } });
+await report(chosen.id, chosen, 'review', { reason: 'Ready.' }, wide);
+ok('an explicit card repository limits discovery without claiming an agent chose it', locations.join() === 'made-up/extra' &&
+  borrowed.join() === 'extra' && !repositoryChosenByRun(await at(chosen.id), 'this-mac/extra'), { locations, borrowed });
+
+borrowed.length = 0;
+const delayed = await newCard('One repository unavailable', 'factory/retry-extra');
+await report(delayed.id, delayed, 'review', { reason: 'Check again.' }, wide);
+ok('an incomplete lookup cannot establish a unique match', (await at(delayed.id)).stages[0] === 'execute' && !borrowed.length);
+offline = false;
+await wide.retry();
+ok('recovery attaches the third repository once all are available',
+  (await at(delayed.id)).stages[0] === 'pr-review' && borrowed.join() === 'extra', borrowed);
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

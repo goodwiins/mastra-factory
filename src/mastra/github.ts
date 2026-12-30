@@ -89,8 +89,12 @@ const comment = (raw: Raw) => ({
 
 export async function openPullRequest(sourceId: string, branch: string, base: string): Promise<OpenPullRequest | undefined> {
   const [owner] = sourceId.split('/');
-  const { rows, nextCursor } = await list(sourceId, `pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(base)}`);
-  return nextCursor ? undefined : pickOpen(rows, branch, base);
+  const { rows, nextCursor, missing } = await list(sourceId, `pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(base)}`);
+  // A failed lookup must not make a PR in a different repository look unique.
+  if (missing || nextCursor) throw new Error(`Could not read all open pull requests for ${branch} in ${sourceId}.`);
+  const match = pickOpen(rows, branch, base);
+  if (!match && rows.length > 1) throw new Error(`Cannot identify a unique pull request for ${branch} in ${sourceId}.`);
+  return match;
 }
 
 /** A missing PR, a merged PR, or a different branch is no evidence for replacing the card's selection. */

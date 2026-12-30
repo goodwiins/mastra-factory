@@ -91,8 +91,14 @@ const talk = await when({
 }, async () => Promise.all([pullRequestReads.listComments(ref), pullRequestReads.listReviews(ref), pullRequestReads.listReviewComments(ref), pullRequestReads.listRequestedReviewers(ref)]));
 const [comments, reviews, lines, reviewers] = talk.value ?? [];
 ok('comments, reviews and reviewers are read', comments?.comments[0]?.body === '' && reviews?.reviews[0]?.state === 'changes-requested' && lines?.comments[0]?.replyToId === '5' && lines.comments[0].side === 'right' && reviewers?.teams.join() === 'team', talk);
-const found = await when({ [at(`pulls?state=open&head=made-up%3Afactory%2Fitem-7&base=main&${page}`)]: [raw] }, () => openPullRequest(repo, 'factory/item-7', 'main'));
+const openPage = at(`pulls?state=open&head=made-up%3Afactory%2Fitem-7&base=main&${page}`);
+const findOpen = () => openPullRequest(repo, 'factory/item-7', 'main');
+const found = await when({ [openPage]: [raw] }, findOpen);
 ok('the open pull request of a branch is found', Boolean(found.value), found);
+const empty = await when({ [openPage]: [] }, findOpen);
+ok('only a complete empty result rules out another repository', !empty.error && empty.value === undefined &&
+  (await when({}, findOpen)).error && (await when({ [openPage]: full }, findOpen)).error &&
+  (await when({ [openPage]: [raw, { ...raw, number: 8 }] }, findOpen)).error);
 const instead = { repositoryId: 11, headBranch: 'factory/item-7', baseBranch: 'main' } as never;
 const [closed, done] = [await when({ [at('pulls/7')]: { ...raw, state: 'closed', merged: false } }, () => closedForReplacement(repo, 7, instead)), await when({ [at('pulls/7')]: { ...raw, state: 'closed', merged: true } }, () => closedForReplacement(repo, 7, instead))];
 ok('a closed one can be replaced, a merged one not', closed.value === true && done.value === false, { closed, done });
