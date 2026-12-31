@@ -9,14 +9,14 @@ export class ReadOnlyLinear extends LinearIntegration {
     const { listItems, listIssues } = this.intake;
     // These issues already have a card. Showing them here invites doing them twice.
     this.intake.listItems = async input => {
-      const known = taken();
       const page = await listItems(input);
+      const known = taken();
       return { ...page, items: page.items.filter(({ metadata }) => !known.has(String(metadata?.identifier))) };
     };
     // The import that runs every few minutes uses this call.
     this.intake.listIssues = async input => {
-      const known = taken();
       const page = await listIssues(input);
+      const known = taken();
       return { ...page, issues: page.issues.filter(({ identifier }) => !known.has(identifier)) };
     };
   }

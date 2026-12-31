@@ -13,8 +13,9 @@ when() { date -r "$1" '+%a %H:%M' 2> /dev/null || echo "an unknown time"; }
 page="$data/claude/status.curl"
 code=000
 answer=""
+transfer=0
 if [ -r "$page" ]; then
-    answer=$(curl -s -m 10 -K "$page" -w '\n%{http_code}' 2> /dev/null)
+    answer=$(curl -s -m 10 -K "$page" -w '\n%{http_code}' 2> /dev/null) || transfer=$?
     code="${answer##*$'\n'}"
     answer="${answer%$'\n'*}"
 else
@@ -23,17 +24,26 @@ else
 fi
 agents=0
 questions=0
-listed=0
+listed_agents=0
+listed_questions=0
+headers=0
 if [ "$code" = 200 ] && [[ "$answer" == factory$'\t'* ]]; then
     server=up
-    while IFS=$'\t' read -r kind since title; do
+    header_pattern=$'^factory\t([0-9]{1,9})\t([0-9]{1,9})$'
+    while IFS= read -r line; do
+        IFS=$'\t' read -r kind since title <<< "$line"
         case "$kind" in
-            factory) agents="$since"; questions="$title" ;;
-            agent) echo "Works since $(when "$since"): $title"; busy=1; listed=$((listed + 1)) ;;
-            question) echo "Waits for you since $(when "$since"): $title"; busy=1; listed=$((listed + 1)) ;;
+            factory)
+                headers=$((headers + 1))
+                if [[ "$line" =~ $header_pattern ]]; then
+                    agents=$((10#${BASH_REMATCH[1]})); questions=$((10#${BASH_REMATCH[2]}))
+                else unsure="The server's answer was cut off or malformed."; fi ;;
+            agent) echo "Works since $(when "$since"): $title"; busy=1; listed_agents=$((listed_agents + 1)) ;;
+            question) echo "Waits for you since $(when "$since"): $title"; busy=1; listed_questions=$((listed_questions + 1)) ;;
+            *) unsure="The server's answer was cut off or malformed." ;;
         esac
-    done <<< "$answer"
-    [ "$agents $questions" = "${agents//[!0-9]/} ${questions//[!0-9]/}" ] && [ "$listed" = $((agents + questions)) ] || unsure="The server's answer was cut off."
+    done <<< "${answer%$'\n'}"
+    [ "$headers" = 1 ] && [ "$listed_agents" = "$agents" ] && [ "$listed_questions" = "$questions" ] || unsure="The server's answer was cut off or malformed."
 elif [ "$code" = 000 ]; then
     server=down
     echo "The factory does not run, or did not answer."
@@ -41,6 +51,7 @@ else
     server=unknown
     unsure="This server cannot say what works or waits (answer $code). It is older than this script, or has an error. Look at the board for questions."
 fi
+if [ "$transfer" != 0 ] && [ "$code" != 000 ]; then unsure="The server's answer was cut off (transfer failed)."; fi
 
 # 2. Look at the runs of Claude Code themselves. Each has a folder and a program that names it.
 programs=$(ps -axww -o command= | grep -F -- "--mcp-config $data/claude/run-" | grep -v grep)

@@ -300,6 +300,8 @@ class Run {
   #timer?: NodeJS.Timeout;
   #batch?: NodeJS.Timeout;
   #child?: ChildProcess;
+  #exited!: () => void;
+  readonly exited = new Promise<void>(resolve => { this.#exited = resolve; });
   /** Only until the first sign that Claude Code took up the input or used a tool. */
   #retry?: ResumeRetry;
   #killTimer?: NodeJS.Timeout;
@@ -369,6 +371,7 @@ class Run {
   #releaseCopies() {
     this.copies?.release();
     this.copies = undefined;
+    this.#exited();
   }
 
   /** A gate or MCP call can reach us before any work shows up on stdout. */
@@ -700,6 +703,9 @@ export class ClaudeCode {
   /** Signs what the owner always allows. Unlike `#key`, no agent is ever given it. */
   readonly #sign: (text: string) => string;
   readonly #runs = new Map<string, Run>();
+  /** Includes stopped workers until they can no longer write. */
+  readonly #workers = new Set<Run>();
+  readonly #starting = new Map<string, Promise<void>>();
   readonly #projects: Projects;
   readonly #recovery: ClaudeRecovery;
   readonly #data: string;
@@ -856,7 +862,20 @@ export class ClaudeCode {
     const session = sessionOf(thread);
     const copies = full && session ? new CopyUse(session) : undefined;
     let started: Run | undefined;
+    const chat = full && typeof thread === 'string' ? thread : undefined;
+    const previous = chat ? this.#starting.get(chat) : undefined;
+    let release!: () => void;
+    const turn = new Promise<void>(resolve => { release = resolve; });
+    if (chat) this.#starting.set(chat, turn);
     try {
+      await previous;
+      if (res.destroyed) return;
+      if (chat) {
+        const writers = [...this.#workers].filter(other => other.chat === chat);
+        for (const other of writers) other.stop();
+        await Promise.all(writers.map(other => other.exited));
+      }
+      if (res.destroyed) return;
       const place = copies && await this.#place(thread, copies);
       if (res.destroyed) return;
       const folders = place ? [place.path, ...place.others.map(other => other.path)] : [];
@@ -884,6 +903,8 @@ export class ClaudeCode {
       run.offered = offered;
       run.given = since;
       this.#runs.set(run.id, run);
+      this.#workers.add(run);
+      void run.exited.then(() => this.#workers.delete(run));
       this.#launch(request, reply, files, run, place);
     } catch (error) {
       started?.stop();
@@ -894,6 +915,8 @@ export class ClaudeCode {
       throw error;
     } finally {
       if (!started) copies?.release();
+      release();
+      if (chat && this.#starting.get(chat) === turn) this.#starting.delete(chat);
     }
   }
 

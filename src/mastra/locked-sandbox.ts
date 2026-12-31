@@ -14,7 +14,7 @@
  * and it is read again for every command.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -95,7 +95,18 @@ export async function mirror(data: string, { name, path }: LocalProject, after =
     remote.delete('HEAD');
     const known = online ? remote : await branches(source, 'refs/heads/');
     try {
-      await move(folder, current, await newest(folder, known, fresh));
+      // A successful fetch is authoritative even when it rewinds or deletes a branch.
+      // Only owner refs changed since that fetch may supersede its cached result.
+      const snapshot = join(folder, 'factory-fetch.json');
+      let wanted: Map<string, string>;
+      if (existsSync(snapshot)) {
+        const saved = JSON.parse(readFileSync(snapshot, 'utf8')) as { owner: [string, string][]; fresh: [string, string][] };
+        const downloaded = new Map(saved.fresh), owner = new Map(saved.owner);
+        const changed = new Map([...known].filter(([branch, commit]) => owner.get(branch) !== commit));
+        // Another fetch may already be updating refs/fresh. Use the last complete snapshot.
+        wanted = await newest(folder, changed, downloaded);
+      } else wanted = await newest(folder, known, fresh);
+      await move(folder, current, wanted);
     } catch (error) {
       if (!fresh.size) throw error;
       console.warn(`[mirror] ${name}: the newest download could not be used, so sessions start from the project folder's own origin. ${reasonOf(error)}`);
@@ -199,7 +210,7 @@ async function newest(folder: string, known: Map<string, string>, fresh: Map<str
  * The login is the owner's `gh`, as for a push in publish.ts. Git asks for it over a pipe, and it is written nowhere,
  * so a session, which can read the mirror, finds none there.
  */
-export async function download(data: string, { name, github }: LocalProject, options: Downloads = {}): Promise<boolean> {
+export async function download(data: string, { name, path, github }: LocalProject, options: Downloads = {}): Promise<boolean> {
   if (!github) return false;
   const folder = join(data, 'mirrors', `${name}.git`);
   const last = downloads.get(folder);
@@ -207,6 +218,11 @@ export async function download(data: string, { name, github }: LocalProject, opt
     const url = (options.remote ?? (repository => `https://github.com/${repository}.git`))(github);
     const settings = ['core.hooksPath=/dev/null', 'protocol.ext.allow=never', 'credential.helper=', 'credential.helper=!gh auth git-credential'].flatMap(setting => ['-c', setting]);
     try {
+      const source = realpathSync(join(path, '.git'));
+      const remote = await branches(source, 'refs/remotes/origin/');
+      const online = remote.size > 0;
+      remote.delete('HEAD');
+      const owner = online ? remote : await branches(source, 'refs/heads/');
       await run(
         '/usr/bin/git',
         ['--git-dir', folder, ...PATIENT, ...settings, 'fetch', '-q', '--prune', '--no-tags', '--no-auto-gc', '--no-write-fetch-head', '--no-recurse-submodules', url, '+refs/heads/*:refs/fresh/*'],
@@ -222,6 +238,9 @@ export async function download(data: string, { name, github }: LocalProject, opt
           timeout: options.longest ?? LONGEST,
         },
       );
+      const snapshot = join(folder, 'factory-fetch.json');
+      writeFileSync(`${snapshot}.new`, JSON.stringify({ owner: [...owner], fresh: [...await branches(folder, 'refs/fresh/')] }));
+      renameSync(`${snapshot}.new`, snapshot);
       return true;
     } catch (error) {
       console.warn(`[mirror] ${name}: the newest commits could not be downloaded, so sessions start from the last ones known here. ${reasonOf(error)}`);

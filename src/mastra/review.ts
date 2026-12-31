@@ -104,7 +104,7 @@ function tiedWithPreviousVisit(card: Card, phase: string, at: string) {
     entry.stage === phase && entry.exitedAt !== undefined && Date.parse(entry.exitedAt) === Date.parse(at));
 }
 
-const refusal = (code: 'forbidden' | 'invalid_transition', reason: string) =>
+const refusal = (code: 'forbidden' | 'invalid_transition' | 'stale', reason: string) =>
   ({ status: 'rejected', code, reason, transitionId: crypto.randomUUID() }) as FactoryTransitionResult;
 
 export class ReviewBoardEngine extends DispatcherBoardEngine {
@@ -193,11 +193,12 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const verdict = verdicts.filter(({ at }) => Date.parse(at) <= reported).at(-1);
     if (verdict?.state !== 'approved' || !(Date.parse(verdict.at) >= entered)) return undefined;
     if (verdicts.some(({ state, at }) => state === 'changes-requested' && !(Date.parse(at) <= reported))) return undefined;
-    if (!verdict.commitId || verdict.commitId !== card.metadata?.pullRequestHeadSha) return undefined;
-    if (record.headSha && record.headSha.toLowerCase() !== verdict.commitId) return undefined;
+    const commit = verdict.commitId?.toLowerCase();
+    if (!commit || commit !== String(card.metadata?.pullRequestHeadSha).toLowerCase()) return undefined;
+    if (record.headSha && record.headSha.toLowerCase() !== commit) return undefined;
     if (await this.#runs.inFlight({ orgId, factoryProjectId, workItemId })) return undefined;
     const current = await this.#cards.getBySource(source);
-    return current?.id === card.id && current.revision === card.revision ? verdict.commitId : undefined;
+    return current?.id === card.id && current.revision === card.revision ? commit : undefined;
   }
 
   async #recover(binding: Binding) {
@@ -233,6 +234,17 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
   }
 
   async #enterReview(request: FactoryTransitionRequest, card: Card, match?: Match) {
+    // Attachment is a write. Honor the completed transition before any lookup
+    // can replace the commit that the already-running reviewer was given.
+    for (const source of pullRequestSources(card)) {
+      const number = pullRequestSourceNumber(source);
+      if (number === undefined) continue;
+      const replay = await this.#cards.getTransitionResultByIngress(request.orgId, request.factoryProjectId,
+        `${request.ingress.identity}:pull-request-${number}`);
+      if (replay) return replay as unknown as FactoryTransitionResult;
+    }
+    if (request.expectedRevision !== card.revision) return refusal('stale', 'The card changed before its pull request could be attached.');
+    if (card.stages.includes(request.stage)) return super.requestMove(request);
     const ready = await this.#withPullRequest(request, card, match);
     if (typeof ready !== 'string') return super.requestMove(ready);
     // Mastra itself refuses a card that never had a pull request. Never reuse an old attachment.
@@ -425,6 +437,19 @@ export class LocalReviews {
     this.#add(input, { id: `this-mac-${before.length + 1}`, url: null, author, body, state: 'commented', commitId, submittedAt: new Date().toISOString() });
   }
 
+  /** Handoff notes are visible locally and carry no approval. */
+  comments(input: PullRequest) {
+    return this.list(input).filter(review => review.state === 'commented' && review.author === 'factory-handoff (this Mac)').map(review => ({
+      id: review.id, url: '', author: review.author, body: review.body ?? '', createdAt: review.submittedAt!, updatedAt: review.submittedAt!,
+    }));
+  }
+
+  comment(input: PullRequest & { body: string }) {
+    this.#add(input, { id: `this-mac-${this.list(input).length + 1}`, url: null, author: 'factory-handoff (this Mac)',
+      body: input.body, state: 'commented', commitId: null, submittedAt: new Date().toISOString() });
+    return this.comments(input).at(-1)!;
+  }
+
   #add(input: PullRequest, review: Review) {
     mkdirSync(join(this.#data, 'reviews'), { recursive: true });
     const file = this.#file(input);
@@ -448,7 +473,7 @@ export class LocalReviews {
       author: 'factory-review (this Mac)',
       body: input.body ?? null,
       state: states[input.event],
-      commitId: input.commitId ?? null,
+      commitId: input.commitId?.toLowerCase() ?? null,
       submittedAt: new Date().toISOString(),
     };
     this.#add(input, review);

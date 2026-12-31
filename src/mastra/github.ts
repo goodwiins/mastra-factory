@@ -58,7 +58,7 @@ export function pull({ sourceId, pullRequestId }: Ref) {
   return [sourceId, pullRequestId] as const;
 }
 
-export const pullRequest = (raw: Raw) => ({
+export const pullRequest = (raw: Raw, repositoryExternalId?: string) => ({
   id: String(raw.number),
   title: raw.title,
   url: raw.html_url,
@@ -73,6 +73,8 @@ export const pullRequest = (raw: Raw) => ({
   mergeable: raw.mergeable ?? null,
   baseBranch: raw.base.ref,
   headBranch: raw.head.ref,
+  headRepositoryExternalId: raw.head.repo?.id != null && raw.head.repo.id === raw.base.repo?.id
+    ? repositoryExternalId ?? String(raw.head.repo.id) : undefined,
   headSha: raw.head.sha,
   createdAt: raw.created_at,
   updatedAt: raw.updated_at,
@@ -120,12 +122,12 @@ export function ownerLogin() {
 export const pullRequestReads: Reads = {
   async listPullRequests({ sourceId, state = 'open', includeDrafts = true, cursor }) {
     const { rows, nextCursor } = await list(sourceId, `pulls?state=${state}`, cursor);
-    return { pullRequests: rows.map(pullRequest).filter(({ draft }) => includeDrafts || !draft), nextCursor };
+    return { pullRequests: rows.map(raw => pullRequest(raw, sourceId)).filter(({ draft }) => includeDrafts || !draft), nextCursor };
   },
   async getPullRequest(ref) {
     const [repository, number] = pull(ref);
     const raw = await read(repository, `pulls/${number}`);
-    return raw && pullRequest(raw);
+    return raw && pullRequest(raw, repository);
   },
   async listComments(ref) {
     const [repository, number] = pull(ref);

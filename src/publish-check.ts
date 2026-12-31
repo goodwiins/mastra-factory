@@ -4,7 +4,7 @@
  * GitHub, and a stand-in `gh` script. No network, no real repository.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -317,9 +317,12 @@ ok('main on GitHub is unchanged', execFileSync('/usr/bin/git', ['--git-dir', hub
 await fails('the same Allow does not publish twice', () => engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never), /owner has not allowed/);
 ok('still one pull request', posts() === 1);
 ok('nothing of the hostile outbox ran on the host', !existsSync(marker));
-for (const name of ['mergePullRequest', 'closePullRequest', 'updatePullRequest', 'createComment'] as const) {
+for (const name of ['mergePullRequest', 'closePullRequest', 'updatePullRequest'] as const) {
   await fails(`${name} stays refused`, () => (engine.versionControl as any)[name]({}), /draft pull requests only/);
 }
+const callsBeforeNote = readFileSync(calls, 'utf8');
+const localNote = await engine.versionControl.createComment({ sourceId: 'made-up/sample', pullRequestId: '7', body: 'Handoff summary.' } as never);
+ok('comments are stored locally without a GitHub write', localNote.author === 'factory-handoff (this Mac)' && localNote.body === 'Handoff summary.' && readFileSync(calls, 'utf8') === callsBeforeNote);
 await tool.execute({ title: 'Add one' }, { requestContext: new Map([['controller', { sessionId: 'chat-1' }]]), agent: { toolCallId: 'call-2' } }).catch(() => undefined);
 await fails('a tool call that could not ask the owner allows nothing', () => engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never), /owner has not allowed/);
 
@@ -368,6 +371,40 @@ for (const [name, change, want] of [
   ok(name, saved.code === 0 && want.test(question.split('The agent wrote the rest.')[0]!), saved.said + question);
 }
 ok('at the end: one pull request, one branch, no hostile code', posts() === 1 && there() === tip() && !existsSync(marker));
+
+// The approval selector must follow the same session environment and base as the native push tool.
+const extraMirror = join(data, 'mirrors/extra.git');
+cpSync(mirrorPath, extraMirror, { recursive: true });
+git(extraMirror, 'update-ref', 'refs/heads/release', git(extraMirror, 'rev-parse', 'main'));
+const extraOutbox = outboxOf(data, 'session-multi', 'extra');
+cpSync(outbox, extraOutbox, { recursive: true });
+writeFileSync(join(extraOutbox, 'objects/info/alternates'), join(extraMirror, 'objects') + '\n');
+const multi = new SweFactory({ data, publisher, folders: [...projects(), { name: 'extra', path: project, github: 'made-up/extra', base: 'unselected' }] });
+const links = ['sample', 'extra'].map((name, position) => ({ id: name, repositoryId: name, connectionId: 'c',
+  inEnvironment: true, position, branch: name === 'extra' ? 'release' : 'main', createdAt: new Date() }));
+const connection = { id: 'c', integrationId: 'swe-factory' };
+multi.routes({ storage: { sourceControl: {
+  integrationId: 'swe-factory', connections: { list: async () => [connection], get: async () => connection },
+  sessions: { getBySessionId: async () => ({ id: 'session-multi', sessionId: 'chat-multi', orgId: 'o', factoryProjectId: 'f', projectRepositoryId: 'sample', branch: BRANCH, baseBranch: 'main' }) },
+  projectRepositories: { get: async ({ id }: any) => links.find(link => link.id === id), listByProject: async () => links },
+  repositories: { get: async ({ id }: any) => ({ id, externalId: id, slug: `this-mac/${id}` }) },
+} } } as never);
+const multiTool: any = multi.tools().pull_request_ask_owner;
+for (const both of [false, true]) {
+  if (both) cpSync(outbox, outboxOf(data, 'session-multi', 'sample'), { recursive: true });
+  let question = '';
+  const ctx = (resumeData?: unknown) => ({ requestContext: new Map([['controller', { sessionId: 'chat-multi' }]]),
+    agent: { toolCallId: `multi-${both}`, resumeData, suspend: async (payload: any) => { question = payload.question; } } });
+  const input = { repository: 'THIS-MAC/EXTRA', title: 'Publish extra' };
+  await multiTool.execute(input, ctx());
+  const allowed = await multiTool.execute(input, ctx(ALLOW));
+  ok(`secondary repository approval works with ${both ? 'both outboxes' : 'only its own outbox'}`, allowed.allowed &&
+    allowed.commit === tip() && question.includes('made-up/extra') && question.includes('release'), { allowed, question });
+}
+await fails('approval refuses a repository outside this session environment', () => multiTool.execute({ repository: 'this-mac/stranger', title: 'No' }, {
+  requestContext: new Map([['controller', { sessionId: 'chat-multi' }]]), agent: { toolCallId: 'stranger' },
+}), /not in this session/);
+ok('secondary approval does not publish anything', posts() === 1 && !existsSync(marker));
 
 console.log(bad ? `${bad} FAILED` : 'ALL PASSED', T);
 process.exit(bad ? 1 : 0);

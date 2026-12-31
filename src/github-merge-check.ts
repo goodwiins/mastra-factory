@@ -22,10 +22,11 @@ type Scenario = {
 
 async function check(label: string, expected: string, scenario: Scenario) {
   const { pages = [[]], flows = [success], draft = false, missing, jobs = [success], statuses = [], files = [{ filename: 'src/app.ts' }], moved } = scenario;
-  const page = (key: string, values: object[]) => ({ total_count: values.length, [key]: values });
   let readFiles = false;
   const facts = await mergeFacts('made-up/sample', '7', async (_, path) => {
     const { pathname, searchParams } = new URL(path, 'https://example.invalid/');
+    const offset = (Number(searchParams.get('page') ?? '1') - 1) * 100;
+    const page = (key: string, values: object[]) => ({ total_count: values.length, [key]: values.slice(offset, offset + 100) });
     switch (pathname) {
       case '/pulls/7': return { ...request, changed_files: files.length, draft, ...(readFiles && scenario.duringRead) };
       case '/pulls/7/files': readFiles = true; return files;
@@ -54,6 +55,13 @@ async function check(label: string, expected: string, scenario: Scenario) {
 }
 
 await check('empty review list', 'merge', {});
+const many = Array.from({ length: 101 }, (_, id) => ({ ...success, id: id + 1, name: `job-${id}`, context: `status-${id}`, state: 'success' }));
+await check('all CI collections can exceed one page', 'merge', { jobs: many, statuses: many, flows: many });
+await check('a check failure on page two counts', 'owner', { jobs: [...many.slice(0, 100), { ...many[100], conclusion: 'failure' }] });
+await check('a status failure on page two counts', 'owner', { statuses: [...many.slice(0, 100), { ...many[100], state: 'failure' }] });
+await check('a workflow failure on page two counts', 'owner', { flows: [...many.slice(0, 100), { ...many[100], conclusion: 'failure' }] });
+await check('duplicate check identities do not count as complete CI', 'wait', { jobs: [success, success] });
+await check('duplicate workflow attempts do not count as complete CI', 'wait', { flows: [success, success] });
 await check('confirm an unchanged draft after reading the files', 'ready', { draft: true, duringRead: {} });
 await check('a hold while reading the files still counts', 'owner', { duringRead: { labels: [{ name: 'hold' }] } });
 await check('a changed draft head invalidates earlier checks', 'incomplete', { draft: true, duringRead: { head: { repo, sha: 'c'.repeat(40) } } });

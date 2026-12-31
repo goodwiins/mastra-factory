@@ -36,6 +36,11 @@ const factory = http.createServer(async (request, response) => {
   if (url === '/moved') return void response.writeHead(302, { location: `${local}/next?x=1` }).end();
   if (url === '/away') return void response.writeHead(302, { location: 'https://elsewhere.example/' }).end();
   if (url === '/stream') return void response.on('close', () => (streamLeft = true)).write('first words');
+  if (url === '/cut') {
+    response.writeHead(200, { 'content-length': 100 });
+    response.write('first words');
+    return void setTimeout(() => response.destroy(), 30);
+  }
   response.writeHead(url === '/broken' ? 500 : 200, { 'set-cookie': ['a=1', 'b=2'] }).end(`factory heard ${body}`);
 });
 factory.on('upgrade', (request, socket, head) => {
@@ -119,6 +124,15 @@ for (const [name, headers] of strangers) {
 }
 
 /** Who gets in. */
+const cut = { closed: false, error: false, complete: false, text: '' };
+const interrupted = http.get({ host: '127.0.0.1', port: gate, path: '/cut', headers: headersOf({}), agent: false }, response => {
+  response.setEncoding('utf8').on('data', part => { cut.text += part; });
+  response.on('error', () => { cut.error = true; });
+  response.on('close', () => { cut.closed = true; cut.complete = response.complete; });
+});
+interrupted.on('error', () => { cut.error = true; });
+ok('a response aborted after headers closes the phone response', await until(() => cut.closed) && cut.error && !cut.complete && cut.text === 'first words', cut);
+interrupted.destroy();
 for (const [name, headers] of [
   ['opened by hand', { 'sec-fetch-site': 'none' }], ['from its own page', { origin: ORIGIN, 'sec-fetch-site': 'same-origin' }], ['from an older browser', {}],
 ] as [string, Extra][]) {

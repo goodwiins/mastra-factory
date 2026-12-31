@@ -110,6 +110,17 @@ const kept = git(path, 'rev-parse', 'refs/remotes/origin/gone');
 await session(good);
 ok('a branch that was rewritten on the remote follows it', mirrored('rewritten') === again);
 ok("a branch that was deleted there stays in the owner's folder", git(path, 'rev-parse', 'refs/remotes/origin/gone') === kept);
+let gone = false;
+try { mirrored('gone'); } catch { gone = true; }
+ok('but a successful fetch removes the deleted branch from the mirror', gone);
+git(other, 'push', '-q', 'origin', `+${old}:refs/heads/main`);
+const ownerBeforeRewind = owners();
+const rewound = await session(good);
+ok('an intentional remote rewind wins over the stale owner descendant', rewound.at === old, rewound);
+const cachedRewind = await session({ ...good, every: 60_000 });
+const offlineRewind = await session({ remote: () => join(T, 'nowhere.git'), every: 0 });
+ok('cached and offline sessions keep the withdrawn tip out', cachedRewind.at === old && offlineRewind.at === old, { cachedRewind, offlineRewind });
+ok('rewinding the mirror leaves all owner refs and work untouched', owners() === ownerBeforeRewind);
 ok('no login is in what a session can read', !/credential|password|token|helper/i.test(readFileSync(join(data, 'mirrors/sample.git/config'), 'utf8')));
 ok('a project without a GitHub repository is not downloaded', await (async () => {
   asked = 0;

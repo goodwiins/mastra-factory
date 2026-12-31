@@ -50,6 +50,8 @@ const server = http.createServer((request, response) => {
   if (!allowed(request)) return response.writeHead(403).end('Not allowed.');
   const onward = forward(request);
   onward.on('response', answer => {
+    answer.on('error', () => response.destroy());
+    answer.on('close', () => { if (!answer.complete) response.destroy(); });
     response.writeHead(answer.statusCode, back(answer.headers));
     answer.pipe(response);
   });

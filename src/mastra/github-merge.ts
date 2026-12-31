@@ -26,6 +26,28 @@ async function all(sourceId: string, path: string, most: number, get: typeof rea
 const named = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const positive = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
 
+/** Counted GitHub collections use pages too. A missing, shifting or repeated page is not green CI. */
+async function collection(sourceId: string, path: string, key: string, get: typeof read) {
+  const rows: Raw[] = [], seen = new Set<string>();
+  let total: number | undefined;
+  for (let page = 1; ; page++) {
+    const result = await get(sourceId, path + (page === 1 ? '' : `&page=${page}`));
+    const count = result?.total_count, batch = result?.[key];
+    if (!Number.isSafeInteger(count) || count < 0 || count > 10_000 ||
+        (total !== undefined && total !== count) || !Array.isArray(batch) ||
+        batch.length !== Math.min(100, count - rows.length)) return null;
+    total = count;
+    for (const row of batch) {
+      if (!row || !positive(row.id)) return null;
+      const id = key === 'workflow_runs' ? `${row.id}:${row.run_attempt}` : String(row.id);
+      if (seen.has(id)) return null;
+      seen.add(id);
+      rows.push(row);
+    }
+    if (rows.length === total) return { total_count: total, [key]: rows };
+  }
+}
+
 function names(files: Raw[]) {
   if (!Array.isArray(files)) return undefined;
   const seen = new Set<string>(), paths: string[] = [];
@@ -90,9 +112,9 @@ export async function mergeFacts(sourceId: string, number: string, get = read, c
   const sha = facts.headSha;
   const base = encodeURIComponent(raw.base.ref);
   const readCI = () => Promise.all([
-    get(repository, `commits/${sha}/check-runs?filter=latest&per_page=100`),
-    get(repository, `commits/${sha}/status?per_page=100`),
-    get(repository, `actions/runs?head_sha=${sha}&per_page=100`),
+    collection(repository, `commits/${sha}/check-runs?filter=latest&per_page=100`, 'check_runs', get),
+    collection(repository, `commits/${sha}/status?per_page=100`, 'statuses', get),
+    collection(repository, `actions/runs?head_sha=${sha}&per_page=100`, 'workflow_runs', get),
   ]);
   const readReviews = () => all(repository, `pulls/${id}/reviews`, 1_000, get);
   const [files, between, reviews, ci] = await Promise.all([

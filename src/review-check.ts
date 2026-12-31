@@ -22,7 +22,7 @@ import { LibSQLFactoryStorage } from '@mastra/libsql';
 
 import { LocalReviews, MOST_REVIEWS, pickOpen, ReviewBoardEngine } from './mastra/review.js';
 import { Merger } from './mastra/merge.js';
-import { closedForReplacement } from './mastra/github.js';
+import { closedForReplacement, programs } from './mastra/github.js';
 import { SweFactory } from './mastra/swe-factory.js';
 
 let bad = 0;
@@ -137,7 +137,7 @@ const report = async (id: string, chat: Chat, key: string, result: { reason: str
 };
 const end = (chat: Chat, by = engine as DispatcherBoardEngine) => by.runEnded(chat.binding, by).then(moved => (moved ? 'moved' : 'stays'), error => String(error.message));
 /** The agent calls Mastra's review tool, and its run ends. */
-const review = async (id: string, event: string, body: string) => {
+const review = async (id: string, event: string, body: string, commitId?: string) => {
   const item = await at(id);
   const number = String(item.metadata?.openPullRequestNumber);
   const target = await resolveRunRepository({ sourceControl: control, orgId, factoryProjectId, item });
@@ -151,7 +151,7 @@ const review = async (id: string, event: string, body: string) => {
     requestContext, providers: [{ id: 'swe-factory', storage: control, versionControl: versionControl as never }], audit: { record: async () => {} } as never,
     workItem: { reviewedChangeRequestId: async () => number } as never,
   });
-  const said = await tools.source_control_review_change_request.execute({ changeRequestId: number, event, body, reason: body.split('\n')[0] });
+  const said = await tools.source_control_review_change_request.execute({ changeRequestId: number, event, body, reason: body.split('\n')[0], ...(commitId ? { commitId } : {}) });
   const result: any = readExitResult('source_control_review_change_request', 'success', said);
   if (result?.factoryExit !== 'outcome') return JSON.stringify(said);
   return report(id, chat, result.outcome, { reason: result.reason, details: result.details, headSha: result.headSha });
@@ -624,6 +624,74 @@ offline = false;
 await wide.retry();
 ok('recovery attaches the third repository once all are available',
   (await at(delayed.id)).stages[0] === 'pr-review' && borrowed.join() === 'extra', borrowed);
+
+// Replay and revision validation must precede the attachment write, including when GitHub has moved.
+const replayCard = await newCard('Replay review entry', 'factory/replay-entry');
+rows = [row(91, 'factory/replay-entry', first)];
+const replayRequest = { orgId, factoryProjectId, workItemId: replayCard.id, board: 'work', stage: 'pr-review',
+  expectedRevision: (await at(replayCard.id)).revision, actor: { type: 'human', id: userId },
+  ingress: { type: 'human', identity: 'replayed-review-entry' }, cause: 'board_move' } as const;
+const enteredReview = await engine.requestMove(replayRequest);
+await queued();
+const beforeReplay = JSON.stringify(await at(replayCard.id));
+rows = [row(91, 'factory/replay-entry', second)];
+const replayed = await engine.requestMove(replayRequest);
+ok('a replay returns its original result without replacing the reviewed head', enteredReview.status === 'accepted' &&
+  JSON.stringify(replayed) === JSON.stringify(enteredReview) && JSON.stringify(await at(replayCard.id)) === beforeReplay &&
+  lent.get(91) === first && !(await queued()), replayed);
+await human(replayCard.id, 'pr-review');
+ok('a fresh request to the current Review stage cannot refresh its head', (await at(replayCard.id)).metadata?.pullRequestHeadSha === first && lent.get(91) === first);
+await review(replayCard.id, 'approve', 'Good.');
+const replayVerdicts = reviews.verdicts({ sourceId: GITHUB, pullRequestId: '91' });
+ok('a verdict inferred from the new GitHub head cannot credit the old review', !(await engine.approved('github:11:pull-request:91', replayVerdicts)));
+
+const staleCard = await newCard('Stale review entry', 'factory/stale-entry');
+rows = [row(92, 'factory/stale-entry', first)];
+const beforeStale = JSON.stringify(await at(staleCard.id));
+const stale = await engine.requestMove({ ...replayRequest, workItemId: staleCard.id,
+  expectedRevision: (await at(staleCard.id)).revision - 1, ingress: { type: 'human', identity: 'stale-entry' } });
+ok('a stale request neither attaches a PR nor lends its commit', stale.status !== 'accepted' &&
+  JSON.stringify(await at(staleCard.id)) === beforeStale && !lent.has(92), stale);
+
+const upper = await newCard('Uppercase review commit', 'factory/uppercase');
+rows = [row(93, 'factory/uppercase', 'a'.repeat(40))];
+await human(upper.id, 'pr-review');
+await review(upper.id, 'approve', 'Good.', 'A'.repeat(40));
+const canonical = reviews.verdicts({ sourceId: GITHUB, pullRequestId: '93' });
+ok('uppercase SHA input is stored and approved in canonical form', canonical[0]?.commitId === 'a'.repeat(40) &&
+  await engine.approved('github:11:pull-request:93', canonical) === 'a'.repeat(40), canonical);
+ok('historical uppercase verdicts still refer to the same commit',
+  await engine.approved('github:11:pull-request:93', canonical.map(one => ({ ...one, commitId: one.commitId?.toUpperCase() ?? null }))) === 'a'.repeat(40));
+
+const handoffContext = new RequestContext();
+handoffContext.set('user', { id: userId, organizationId: orgId, workosId: userId } as never);
+handoffContext.set('controller', { sessionId: replayCard.sessionId, getState: () => ({}) } as never);
+let fork = false;
+const githubReads: string[] = [];
+const reads = mock.method(programs, 'run', (async (command: string, args: string[]) => {
+  if (command !== 'gh' || args.slice(0, 3).join() !== 'api,--method,GET') throw new Error('This fixture only permits GitHub reads.');
+  const path = args.at(-1)!;
+  githubReads.push(path);
+  const pr = row(94, 'factory/replay-entry', second);
+  if (fork) pr.head.repo.id = 12;
+  const answer = path.includes('/issues/94/comments') ? [] : path.includes('/pulls?') ? [pr] : pr;
+  return { stdout: JSON.stringify(answer), stderr: '' };
+}) as never);
+try {
+  const tools: any = await createSourceControlTools({ requestContext: handoffContext,
+    providers: [{ id: 'swe-factory', storage: control, versionControl: integration.versionControl }], audit: { record: async () => {} } as never });
+  const handed = await tools.source_control_hand_off_change_request.execute({ title: 'Existing PR', summary: 'Fixed the review feedback.', headSha: second });
+  const notes = await integration.versionControl.listComments({ sourceId: GITHUB, pullRequestId: '94' } as never);
+  const recorded = await control.sessionRepositories.listBySession({ sessionId: replayCard.sessionId });
+  ok('native handoff recognizes the existing local-repository PR', handed.handedOff === 'commented' && handed.changeRequestId === '94' &&
+    recorded.some(item => item.changeRequestId === '94') && githubReads.some(path => path.includes('/pulls?')), handed);
+  ok('handoff persists a local summary without granting approval or a GitHub write', notes.comments.length === 1 &&
+    notes.comments[0]?.body.includes('Fixed the review feedback.') && notes.comments[0]?.author === 'factory-handoff (this Mac)' &&
+    !reviews.verdicts({ sourceId: GITHUB, pullRequestId: '94' }).length, notes);
+  fork = true;
+  const foreign = await integration.versionControl.getPullRequest({ sourceId: GITHUB, pullRequestId: '94' } as never);
+  ok('a fork cannot claim this local repository identity', foreign && foreign.headRepositoryExternalId !== 'sample', foreign);
+} finally { reads.mock.restore(); }
 
 console.log(bad ? `${bad} FAILED` : 'All passed.');
 process.exit(bad ? 1 : 0);

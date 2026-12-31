@@ -35,6 +35,16 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (value === 'unread') break;
   emit({ ...message, isReplay: true });
   if (value === 'unfinished') break;
+  if (value === 'old-writer') {
+    process.on('SIGTERM', () => {
+      writeFileSync('signalled', '');
+      setTimeout(() => { writeFileSync('artifact', 'old'); process.exit(0); }, 300);
+    });
+    writeFileSync('ready', String(process.pid));
+    setTimeout(() => process.exit(1), 15_000);
+    continue;
+  }
+  if (value === 'replacement') writeFileSync('artifact', 'replacement');
   if (value === 'finishing') {
     // EOF proves the bridge received the result. Hold the process open until the test releases it.
     process.on('SIGTERM', () => writeFileSync('signalled', ''));
@@ -219,6 +229,20 @@ try {
   }
 
   const failedWorker = session('background-error', 'shared'), retry = session('shared');
+  const replacing = session('same-session'), replacingFolder = join(data, 'same-session');
+  const oldController = new AbortController();
+  const oldWriter = send(replacing, 'old-writer', undefined, false, oldController.signal).catch(error => error.name);
+  await waitFor(() => existsSync(join(replacingFolder, 'ready')));
+  cancelled.add(replacing);
+  oldController.abort();
+  assert.equal(await oldWriter, 'AbortError');
+  await waitFor(() => existsSync(join(replacingFolder, 'signalled')));
+  cancelled.delete(replacing);
+  const replacement = await send(replacing, 'replacement');
+  await delay(400);
+  check('a stopped worker cannot overwrite its same-session replacement', replacement.finish === 'stop' &&
+    readFileSync(join(replacingFolder, 'artifact'), 'utf8') === 'replacement', replacement);
+
   const failure = await send(failedWorker, 'background-error');
   try {
     assert.match(failure.error, /failed turn/);
