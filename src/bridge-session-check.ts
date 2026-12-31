@@ -35,6 +35,17 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (value === 'unread') break;
   emit({ ...message, isReplay: true });
   if (value === 'unfinished') break;
+  if (value === 'finishing') {
+    // EOF proves the bridge received the result. Hold the process open until the test releases it.
+    process.on('SIGTERM', () => writeFileSync('signalled', ''));
+    writeFileSync('ready', String(process.pid));
+    process.stdin.once('end', () => writeFileSync('finishing', ''));
+    setTimeout(() => process.exit(1), 15_000);
+    setInterval(() => { if (existsSync('exit-now')) process.exit(0); }, 10);
+    text('complete');
+    emit({ type: 'result', is_error: false, session_id: message.uuid, usage: {} });
+    continue;
+  }
   if (value === 'stopping' || value === 'stubborn' || value === 'background-error') {
     process.on('SIGTERM', () => {
       if (value === 'stopping') result();
@@ -152,6 +163,34 @@ try {
   check('same model continues without a notice', finished.words === 'answered on sonnet', finished);
   const released = await send(other, 'hello');
   check('completed worker releases the copies', released.words === 'answered on sonnet', released);
+
+  for (const mode of ['clean', 'stop', 'linger']) {
+    const folder = join(data, mode), reserved = join(data, 'during-exit');
+    const id = session(mode, 'during-exit'), contender = session('during-exit');
+    const controller = new AbortController();
+    const ending = send(id, 'finishing', undefined, false, controller.signal);
+    try {
+      await waitFor(() => existsSync(join(folder, 'finishing')));
+      assert(CopyUse.busy([reserved]));
+      if (mode === 'stop') {
+        cancelled.add(id);
+        controller.abort();
+        await assert.rejects(ending, { name: 'AbortError' });
+        await waitFor(() => existsSync(join(folder, 'signalled')));
+        await delay(1_150); // beyond the checkpoint grace, before forced termination
+      }
+      if (mode === 'linger') assert.equal((await ending).words, 'complete', 'a slow exit still delivers the answer');
+      if (mode !== 'clean') {
+        const denied = await send(contender, 'hello');
+        process.kill(Number(readFileSync(join(folder, 'ready'), 'utf8')), 0);
+        check(`keep the checkout until the worker exits after ${mode}`, denied.status === 502 && CopyUse.busy([reserved]), denied);
+      }
+    } finally {
+      writeFileSync(join(folder, 'exit-now'), '');
+    }
+    if (mode === 'clean') assert.equal((await ending).words, 'complete');
+    await waitFor(() => !CopyUse.busy([reserved]));
+  }
 
   // Close the HTTP request as Stop does. Even a result during shutdown cannot
   // let another worker into either folder before the first one has exited.

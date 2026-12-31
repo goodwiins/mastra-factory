@@ -16,6 +16,7 @@ import { FactoryProjectsStorage } from '@mastra/factory/storage/domains/projects
 import { SourceControlStorage } from '@mastra/factory/storage/domains/source-control/base';
 import { LibSQLFactoryStorage } from '@mastra/libsql';
 
+import { ClaudeRecovery } from './mastra/claude-recovery.js';
 import { SweFactory } from './mastra/swe-factory.js';
 
 /** The second factory gains another project while its original sessions still exist. */
@@ -96,7 +97,45 @@ try {
   assert.deepEqual(places.map(place => [place.name, place.path, place.main]), [['second', copy('second', wide), main('second')], ['first', copy('first', wide), main('first')]]);
   for (const { path } of places) assert.equal(on(path), 'factory/wide');
   assert.deepEqual(places.map(({ base }) => base), ['develop', 'main']);
+  for (const place of places) {
+    assert.deepEqual(place.identity, {
+      orgId, userId, branch: wide.branch, ...links.get(place.name as Name),
+      checkout: { headFile: join(git(place.path, 'rev-parse', '--absolute-git-dir'), 'HEAD') },
+    }, 'recovery uses the actual Factory owner, branch and each repository link');
+  }
   console.log('PASS the other project of the same factory is a copy too, from its own base branch');
+
+  // The session's configured branch stays the same when a reviewer detaches a worktree.
+  const recovery = new ClaudeRecovery(data, 'places check');
+  const firstTurn = [{ role: 'user', content: 'review' }];
+  const follow = [...firstTurn, { role: 'assistant', content: 'done' }, { role: 'user', content: 'continue' }];
+  const scope = async () => ({ model: 'sonnet-my-mac', folders: await engine.placesOf(wide.sessionId) });
+  async function canResumeAfter(change: () => void) {
+    const id = randomUUID();
+    recovery.begin(wide.sessionId, await scope(), firstTurn).save(id, firstTurn, 'done');
+    change();
+    return recovery.begin(wide.sessionId, await scope(), follow).resume?.id === id;
+  }
+  const secondary = places[1].path;
+  assert(await canResumeAfter(() => git(secondary, 'commit', '--allow-empty', '-qm', 'next')), 'same named branch');
+  assert(!await canResumeAfter(() => git(secondary, 'checkout', '-q', '--detach')), 'detaching even at the same commit changes scope');
+  assert(await canResumeAfter(() => {}), 'same detached commit');
+  assert(!await canResumeAfter(() => git(secondary, 'checkout', '-q', '--detach', 'HEAD^')), 'different detached commit');
+  assert(!await canResumeAfter(() => git(secondary, 'checkout', '-q', wide.branch)), 'back on the card branch');
+  assert(!await canResumeAfter(() => git(places[0].path, 'checkout', '-q', '--detach')), 'primary worktree detached');
+  git(places[0].path, 'checkout', '-q', wide.branch);
+  // Reviewing a different commit can be part of the turn itself. Match its final checkout.
+  for (const restore of [false, true]) {
+    const id = randomUUID();
+    const turn = recovery.begin(wide.sessionId, await scope(), firstTurn);
+    git(secondary, 'checkout', '-q', '--detach', 'HEAD^');
+    turn.save(id, firstTurn, 'done');
+    if (restore) git(secondary, 'checkout', '-q', wide.branch);
+    const next = recovery.begin(wide.sessionId, await scope(), follow);
+    assert.equal(next.resume?.id, restore ? undefined : id, 'resume only at the checkout where work finished');
+    if (!restore) git(secondary, 'checkout', '-q', wide.branch);
+  }
+  console.log('PASS recovery follows the actual branch or detached commit in each worktree');
 
   const made = async (branch: string) => {
     const it = await session('second', branch);

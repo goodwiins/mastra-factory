@@ -241,6 +241,9 @@ async function planCopy(project: Source, { id, branch }: Session, factory: strin
     const list = users(note);
     if (!lines(list).includes(id)) appendFileSync(list, `${id}\n`);
     await carry(main, copy, join(dirname(list), 'factory-carried.json'), owned);
+    // maker resolved this worktree's own Git directory. A worker can detach during a
+    // review, so recovery needs to read its HEAD again when the answer is complete.
+    return { path: copy, checkout: { headFile: join(dirname(note), 'HEAD') } };
   };
   return { copy, prepare };
 }
@@ -248,7 +251,7 @@ async function planCopy(project: Source, { id, branch }: Session, factory: strin
 /** Reserve all copies together before even one of them is touched. The bridge
  * holds its reservation through the worker's lifetime. Standalone callers only
  * need it during preparation. */
-export async function copiesFor(projects: Source[], session: Session, factory: string, use?: CopyUse): Promise<string[]> {
+export async function copiesWithCheckouts(projects: Source[], session: Session, factory: string, use?: CopyUse) {
   if (!SESSION.test(session.id) || (use && use.session !== session.id)) throw new Error('Unexpected session id.');
   const mains = projects.map(project => realpathSync(project.path));
   if (new Set(mains).size !== mains.length) throw new Error('Two projects share the same folder.');
@@ -259,11 +262,16 @@ export async function copiesFor(projects: Source[], session: Session, factory: s
     reservation.reserve(paths);
     // A failed preparation must not release a sibling's copy while it is still writing.
     const results = await Promise.allSettled(plans.map(plan => plan.prepare()));
-    const failure = results.find(result => result.status === 'rejected');
-    if (!use || failure) reservation.release();
-    if (failure) throw failure.reason;
-    return paths;
+    if (!use || results.some(result => result.status === 'rejected')) reservation.release();
+    return results.map(result => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
   });
+}
+
+export async function copiesFor(projects: Source[], session: Session, factory: string, use?: CopyUse): Promise<string[]> {
+  return (await copiesWithCheckouts(projects, session, factory, use)).map(({ path }) => path);
 }
 
 /** The folder where this session works on one project. */

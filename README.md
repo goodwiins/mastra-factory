@@ -47,6 +47,20 @@ In every factory, each `-my-mac` session works in its own Git worktree of the pr
 
 The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed, or another session that worked in it still exists. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
 
+### Continuing a Claude Code chat
+
+After a `-my-mac` model finishes an answer, you can restart Factory and send your next message in the same chat. Factory checks the history, owner, branch, repositories, worktrees, model and available tools. If they match, it runs `claude --resume` with just your new messages.
+
+Factory checks each worktree against the checkout where the previous turn finished. New commits on the same branch keep the chat resumable. If a review finished on a detached commit, the worktree must still be on that commit. Switching back to the branch starts from chat history.
+
+For a turn without background work, Factory waits up to one second after the final result for Claude Code to exit cleanly. If it takes longer, Factory delivers the answer and skips the checkpoint. When a turn includes background work, Factory waits for the worker to exit before finalizing the answer. A clean exit can then save a checkpoint even after that first second. Other sessions must wait for the worker to exit before they can use its worktrees, including after you press Stop.
+
+A changed context or missing checkpoint starts a fresh conversation from the Factory history. If Claude Code has removed its local transcript, Factory tries once with that history, provided the CLI reported the missing conversation before doing any work.
+
+A restart still interrupts work in progress. Check `./idle.sh` first. If a run was interrupted, check what it changed before sending a new message. Factory keeps ordinary answers and tool results when it rebuilds the chat. An approval belongs to the worker that asked for it and cannot start work after that worker ends. Each new worker gets its own approval gate.
+
+Older chats used the same ID format for questions and approvals. If the history has lost the question, Factory treats an isolated “Allow once”, “Always allow”, “Deny” or gate timeout from that older format as a closed approval.
+
 ## On this Mac
 
 The factory and its iPhone link start when you log in, and again after a crash. The server is also restarted when it has answered before and then gives no answer nine times in a row, about 90 seconds. They are two login items:
@@ -158,6 +172,7 @@ This folder is private. It is not in Git. Losing `secrets` makes the saved crede
 | `backups` | What `./backup.sh` saved. It holds your keys too |
 | `home` | The home folder of the server, so that it does not find your own logins. Mastra's settings and the [traces](#traces) are in it, under `Library/Application Support/mastracode` |
 | `claude` | Working files of the `claude` runs. Emptied at each start |
+| `claude-resume` | One private checkpoint per completed `-my-mac` chat. It contains a version, a Claude conversation ID and a signature. The conversation itself stays with Claude Code. Removing these checkpoints while Factory is stopped makes the next turns use Factory history |
 | `sandboxes`, `locks` | The folder and the lock of each session |
 | `mirrors` | Git copies of your projects that sessions read |
 | `outbox` | What sessions pushed. It is still only on this Mac |

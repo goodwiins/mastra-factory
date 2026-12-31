@@ -26,7 +26,7 @@ import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js'
 import { Merger, mergeMode, mergeSetting } from './merge.js';
 import { LocalReviews, ReviewBoardEngine, selectedSources } from './review.js';
 import type { CopyUse } from './copy-use.js';
-import { copiesFor, sweep } from './worktree.js';
+import { copiesWithCheckouts, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
@@ -364,12 +364,16 @@ export class SweFactory implements FactoryIntegration {
    * Where a `-my-mac` chat works: in its own copy of each of those projects. `main` is the project's real folder.
    * This makes the copies that are missing, so only starting an agent may call it.
    */
-  async placesOf(sessionId: string, use?: CopyUse): Promise<(Profile & { main: string })[]> {
+  async placesOf(sessionId: string, use?: CopyUse) {
     const found = await this.#repositoriesOf(sessionId);
     if (!found) return [];
-    const projects = found.repositories.map(({ project }) => project);
-    const paths = await copiesFor(projects, { id: sessionId, branch: found.session.branch }, realpathSync(this.#data), use);
-    return projects.map((project, i) => ({ ...project, path: paths[i], main: project.path }));
+    const { repositories, session: { orgId, userId, factoryProjectId, branch } } = found;
+    const copies = await copiesWithCheckouts(repositories.map(({ project }) => project), { id: sessionId, branch }, realpathSync(this.#data), use);
+    // Two sessions can share a copy. Bind recovery to the same records that selected it.
+    return repositories.map(({ project, id }, i) => ({
+      ...project, path: copies[i].path, main: project.path,
+      identity: { orgId, userId, factoryProjectId, branch, projectRepositoryId: id, checkout: copies[i].checkout },
+    }));
   }
 
   /** Removes the clean copies of deleted sessions, in every project. */
