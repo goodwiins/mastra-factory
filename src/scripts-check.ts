@@ -12,7 +12,7 @@ import { chmodSync, cpSync, closeSync, existsSync, mkdirSync, mkdtempSync, openS
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { SourceControlStorage } from '@mastra/factory/storage/domains/source-control/base';
@@ -35,7 +35,7 @@ writeFileSync(join(app, 'login/run.sh'), '#!/bin/bash\nexec -a "bash login/run.s
 
 /** Runs one of them to its end. No server of this Mac is ever asked: the port is one where nothing listens. */
 async function run(script: string, ...args: string[]) {
-  const child = spawn('/bin/bash', [join(app, script), ...args], { cwd: T, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: T, TMPDIR: T, LANG: 'en_US.UTF-8', CLAUDE_PORT: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn('/bin/bash', [join(app, script), ...args], { cwd: T, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: T, TMPDIR: T, LANG: 'en_US.UTF-8', CLAUDE_PORT: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let text = '';
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', part => (text += part));
   const [code] = await once(child, 'close');
@@ -170,6 +170,12 @@ async function idle() {
     const server = http.createServer((request, response) => {
       if (answer === undefined) return;
       const key = request.headers.authorization === 'Bearer made-up' && request.url === '/status';
+      if (name === 'partial transfer') {
+        response.writeHead(200, { 'content-length': 100 });
+        response.write(String(answer));
+        setTimeout(() => response.destroy(), 25);
+        return;
+      }
       response.writeHead(typeof answer === 'number' ? answer : key ? 200 : 401).end(typeof answer === 'string' ? answer : '');
     });
     server.listen(0, '127.0.0.1');
@@ -207,6 +213,14 @@ async function idle() {
   ok('and so may a run that outlived its server', run1!.code === 1 && /a Claude Code run, title unknown/.test(run1!.text), run1);
   ok('a server that is about to start counts too', starts!.code === 1 && /is starting the server/.test(starts!.text), starts);
   ok('it tells about a crash of today', crashed!.code === 0 && /Note: the server crashed or hung/.test(crashed!.text), crashed);
+  for (const [name, answer] of [
+    ['partial transfer', 'factory\t0\t0\n'], ['missing count', 'factory\t0\t\n'],
+    ['repeated header', 'factory\t0\t0\nfactory\t0\t0\n'],
+    ['wrong row kind', `factory\t1\t0\nquestion\t${now}\tWaiting\n`],
+  ]) {
+    const result = await ask(name!, answer);
+    ok(`idle: ${name} cannot permit a restart`, result.code === 1 && BUSY.test(result.text), result);
+  }
 }
 
 /** These two know only the `.data` beside them, which is a made-up one here. */
@@ -216,6 +230,14 @@ async function switches() {
   const said = [];
   for (const word of ['', 'on', 'try', 'off', 'yes']) said.push({ word, ...(await run('merge.sh', ...(word ? [word] : []))), file: existsSync(file) ? readFileSync(file, 'utf8') : '' });
   ok('merge: it starts off, turns on and off, and says so', said.map(({ code, text }) => `${code} ${text.split(':')[0]}`).join() === '0 Off,0 On,0 Trial,0 Off,2 Usage' && said.map(one => one.file.trim()).join() === ',{"mode": "on"},{"mode": "try"},{"mode": "off"},{"mode": "off"}', said);
+  write(file, '{"mode":"on"}');
+  const compact = await run('merge.sh');
+  ok('merge: compact JSON agrees with the server', compact.code === 0 && compact.text.startsWith('On:'), compact);
+  const alternate = made('alternate merge');
+  const switched = await run('merge.sh', 'try', alternate);
+  const readBack = await run('merge.sh', '', alternate);
+  ok('merge: custom data folders are read and written consistently', switched.code === 0 && readBack.text.startsWith('Trial:') &&
+    JSON.parse(readFileSync(join(alternate, 'merge.json'), 'utf8')).mode === 'try' && JSON.parse(readFileSync(file, 'utf8')).mode === 'on', { switched, readBack });
   write(always, JSON.stringify({ 'push made-up/repo sample': 1, 'draft made-up/repo sample': 1 }, null, 2));
   const [shown, off, after] = [await run('always.sh'), await run('always.sh', 'off'), await run('always.sh')];
   ok('always: it shows what is allowed, and takes all of it back', /Push card branches of sample to made-up\/repo\nOpen draft pull requests of sample on made-up\/repo/.test(shown.text) && off.code === 0 && readFileSync(always, 'utf8').trim() === '{}' && /^Nothing\./.test(after.text), { shown, off, after });

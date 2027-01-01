@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -128,6 +128,18 @@ async function carry(main: string, copy: string, record: string, owned: boolean)
   for (const name of await ignoredIn(copy, names.filter(name => !sources.has(name)))) {
     const to = join(copy, name), old = previous.get(name);
     if (old && lstatSync(to, { throwIfNoEntry: false })?.isFile() && matches(old, stamp(to))) rmSync(to);
+  }
+  // Only empty ancestors of previously managed files can make way for a
+  // directory-to-file change. An edited or session-created child keeps it.
+  for (const name of sources.keys()) {
+    const descendants = names.filter(old => previous.has(old) && old.startsWith(name + '/'));
+    if (!descendants.length) continue;
+    const directories = new Set<string>();
+    for (const old of descendants) for (let dir = dirname(old); dir === name || dir.startsWith(name + '/'); dir = dirname(dir)) directories.add(dir);
+    for (const dir of await ignoredIn(copy, [...directories].sort((a, b) => b.length - a.length))) {
+      const path = join(copy, dir);
+      if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory() && readdirSync(path).length === 0) rmdirSync(path);
+    }
   }
   for (const name of await ignoredIn(copy, names.filter(name => sources.has(name)))) {
     const from = sources.get(name)!, to = join(copy, name), old = previous.get(name);
@@ -308,6 +320,21 @@ export function sweep(project: Source, live: (what: { session: string; branch?: 
       if (all.some(other => other.path.startsWith(path + sep) && existsSync(other.path))) continue;
       // A commit that no branch holds would be lost with the folder.
       if (!branch && !(await git(path, 'for-each-ref', '--count=1', '--contains', 'HEAD')).trim()) continue;
+      // Git removes ignored files without warning. Only unchanged files that
+      // Factory carried are disposable; unknown ignored content may be work.
+      try {
+        const record = join(dirname(note), 'factory-carried.json');
+        const carried = new Map<string, CarryStamp>(existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : []);
+        const ignored = (await git(path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard')).split('\0').filter(Boolean);
+        if (ignored.some(name => {
+          const old = carried.get(name), file = join(path, name);
+          return !old || !lstatSync(file, { throwIfNoEntry: false })?.isFile() || !matches(old, stamp(file));
+        })) continue;
+      } catch (error) {
+        // A partial listing (for example, Git exceeded maxBuffer) cannot prove this copy is clean.
+        console.warn(`[sweep] Keeping ${path}. Could not check ignored files. ${String(error).split('\n')[0]}`);
+        continue;
+      }
       if (await works(main, 'worktree', 'remove', path)) removed.push(path);
     }
     return removed;

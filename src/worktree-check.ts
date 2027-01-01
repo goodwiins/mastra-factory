@@ -77,7 +77,9 @@ try {
   assert.equal(readFileSync(file(legacy, 'mine.md'), 'utf8'), 'independent');
   writeFileSync(file(main, 'SKILL.md'), 'skill');
   writeFileSync(join(main, '.claude/settings.json'), '{"v":2}');
-  assert.deepEqual(await sweep(project, async ({ session }) => session !== oldCard.id), [legacy]);
+  assert.deepEqual(await sweep(project, async ({ session }) => session !== oldCard.id), []);
+  assert.equal(readFileSync(file(legacy, 'edited.md'), 'utf8'), 'local edits');
+  assert.equal(readFileSync(file(legacy, 'mine.md'), 'utf8'), 'independent');
   console.log('PASS upgrade adopts matching managed files once, preserving different and later coincidentally identical files');
 
   git(one, 'switch', '-qc', 'scratch/other');
@@ -358,6 +360,38 @@ try {
   const continued = await copyFor(project, { id: id(18), branch: 'factory/item-7' }, data);
   assert.equal(git(continued, 'rev-parse', 'HEAD'), git(two, 'rev-parse', 'HEAD'));
   console.log('PASS new copies use the downloaded main without moving origin, the owner draft, FETCH_HEAD or an existing branch');
+
+  const shape = '.claude/skills/shape';
+  mkdirSync(join(main, shape, 'nested'), { recursive: true });
+  writeFileSync(join(main, shape, 'nested/SKILL.md'), 'original');
+  const shapeCopies = await Promise.all([30, 31, 32].map(n => copyFor(project, { id: id(n), branch: `factory/shape-${n}` })));
+  writeFileSync(join(shapeCopies[1], shape, 'nested/SKILL.md'), 'edited locally');
+  writeFileSync(join(shapeCopies[2], shape, 'new.md'), 'new local file');
+  rmSync(join(main, shape), { recursive: true });
+  writeFileSync(join(main, shape), 'now a file');
+  for (const n of [30, 31, 32]) await copyFor(project, { id: id(n), branch: `factory/shape-${n}` });
+  assert.equal(readFileSync(join(shapeCopies[0], shape), 'utf8'), 'now a file');
+  assert.equal(readFileSync(join(shapeCopies[1], shape, 'nested/SKILL.md'), 'utf8'), 'edited locally');
+  assert.equal(readFileSync(join(shapeCopies[2], shape, 'new.md'), 'utf8'), 'new local file');
+  console.log('PASS a managed directory can become a file without removing edited or new children');
+
+  const disposable = await copyFor(project, { id: id(34), branch: 'factory/pristine' });
+  const edited = await copyFor(project, { id: id(35), branch: 'factory/edited-ignored' });
+  const unknown = await copyFor(project, { id: id(36), branch: 'factory/new-ignored' });
+  writeFileSync(join(edited, '.claude/settings.json'), '{"local":"keep"}');
+  writeFileSync(join(unknown, '.env'), 'LOCAL=keep');
+  assert.deepEqual(await sweep(project, async ({ session }) => ![id(34), id(35), id(36)].includes(session)), [disposable]);
+  assert.equal(readFileSync(join(edited, '.claude/settings.json'), 'utf8'), '{"local":"keep"}');
+  assert.equal(readFileSync(join(unknown, '.env'), 'utf8'), 'LOCAL=keep');
+  console.log('PASS cleanup removes pristine carried files but preserves edited and unknown ignored files');
+
+  // A failed ls-files (including output larger than its buffer) is inconclusive for this copy only.
+  const unreadable = await copyFor(project, { id: id(37), branch: 'factory/unreadable' });
+  const later = await copyFor(project, { id: id(38), branch: 'factory/later' });
+  writeFileSync(join(git(unreadable, 'rev-parse', '--absolute-git-dir'), 'index'), 'broken index');
+  assert.deepEqual(await sweep(project, async ({ session }) => ![id(37), id(38)].includes(session)), [later]);
+  assert(existsSync(unreadable));
+  console.log('PASS a failed ignored-file listing preserves that copy and cleanup reaches the next one');
 
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');

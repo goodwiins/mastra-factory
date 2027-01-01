@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { mock } from 'node:test';
 
 import { ReadOnlyLinear } from './mastra/linear.js';
 import { SweFactory } from './mastra/swe-factory.js';
@@ -48,6 +49,25 @@ ok('a project path starts at the owner\'s home folder', engine.projects()[0]!.pa
 
 const linear = new ReadOnlyLinear({ clientId: 'a', clientSecret: 'b', taken: () => engine.issues() });
 ok('Linear is asked for reading only', new URL(linear.buildAuthorizeUrl('s', 'http://localhost/x')).searchParams.get('scope') === 'read');
+
+// While Linear is answering, another request puts this issue on the board.
+for (const method of ['listItems', 'listIssues'] as const) {
+  let taken = new Set<string>();
+  const racing = new ReadOnlyLinear({ clientId: 'a', clientSecret: 'b', taken: () => taken });
+  mock.method(racing as any, 'loadConnection', async () => ({ accessToken: 'made-up' }));
+  mock.method(racing as any, 'getFreshAccessToken', async () => 'made-up');
+  mock.method(racing as any, 'listActiveIssues', async () => {
+    await Promise.resolve();
+    taken = new Set(['GOO-42']);
+    return { issues: [{ id: 'issue-42', projectId: 'project', identifier: 'GOO-42', title: 'Already taken' },
+      { id: 'issue-43', projectId: 'project', identifier: 'GOO-43', title: 'Still available' }], nextCursor: null };
+  });
+  const input = { orgId: 'o', connection: { type: 'oauth', accessToken: 'made-up' }, sourceIds: ['project'] };
+  const page = await (racing.intake[method] as any)(input);
+  const values = method === 'listItems' ? page.items.map((item: any) => item.metadata.identifier) : page.issues.map((item: any) => item.identifier);
+  ok(`Linear ${method} filters against the board after the page arrives`, values.join() === 'GOO-43', values);
+  mock.restoreAll();
+}
 
 if (process.argv[2]) {
   const db = new DatabaseSync(process.argv[2], { readOnly: true });

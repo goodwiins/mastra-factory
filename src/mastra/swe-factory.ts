@@ -19,7 +19,7 @@ import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
 import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
-import { Publisher } from './publish.js';
+import { Publisher, type PublicationTarget } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
@@ -30,6 +30,7 @@ import { copiesWithCheckouts, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
+type CreatePullRequest = Parameters<VersionControl['createPullRequest']>[0] & { publicationTarget?: PublicationTarget };
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
 export type Profile = { name: string; path: string; base: string; github?: string };
 /** `linear` names the Linear project whose new issues come to this factory. */
@@ -144,13 +145,27 @@ export class SweFactory implements FactoryIntegration {
       return { cloneUrl: localCloneUrl(profile.name), authorization: { scheme: 'bearer', token: 'local' } };
     },
     ...pullRequestReads,
+    listPullRequests: async input => {
+      const page = await pullRequestReads.listPullRequests(input);
+      return { ...page, pullRequests: page.pullRequests.map(pull => this.#localHead(input.sourceId, pull)) };
+    },
+    getPullRequest: async input => {
+      const pull = await pullRequestReads.getPullRequest(input);
+      return pull && this.#localHead(input.sourceId, pull);
+    },
     // Publishes the one commit the owner allowed through `pull_request_ask_owner`, as a draft. Anything else is refused.
-    createPullRequest: async ({ sourceId, title, body, baseBranch, headBranch }) =>
-      pullRequest(await this.#publisher.publish({ github: sourceId, branch: headBranch, base: baseBranch, title, body })),
+    createPullRequest: async ({ sourceId, title, body, baseBranch, headBranch, publicationTarget }: CreatePullRequest) =>
+      pullRequest(await this.#publisher.publish({ github: sourceId, branch: headBranch, base: baseBranch, title, body,
+        target: publicationTarget }), this.projects().find(project => project.github === sourceId)?.name),
     updatePullRequest: refuse,
     closePullRequest: refuse,
     mergePullRequest: refuse,
-    createComment: refuse,
+    // Handoff summaries stay here with the review; this does not authorize a GitHub write.
+    createComment: async input => this.#reviews.comment(input),
+    listComments: async input => {
+      const page = await pullRequestReads.listComments(input);
+      return input.cursor ? page : { ...page, comments: [...page.comments, ...this.#reviews.comments(input)] };
+    },
     updateComment: refuse,
     deleteComment: refuse,
     getReview: refuse,
@@ -178,6 +193,11 @@ export class SweFactory implements FactoryIntegration {
     requestReviewers: refuse,
     removeRequestedReviewers: refuse,
   };
+
+  #localHead(sourceId: string, pull: NonNullable<Awaited<ReturnType<VersionControl['getPullRequest']>>>) {
+    return { ...pull, headRepositoryExternalId: pull.headRepositoryExternalId === sourceId
+      ? this.projects().find(project => project.github === sourceId)?.name : undefined };
+  }
 
   /** Full-access builders can finish without ever starting a locked checkout. */
   async lendForReview(name: string, number: number, head: string) {
@@ -243,18 +263,19 @@ export class SweFactory implements FactoryIntegration {
       pull_request_ask_owner: createTool({
         id: 'pull_request_ask_owner',
         description:
-          "Asks the owner whether this session's pushed branch may be published to GitHub as a draft pull request. Call it after source_control_push_branch and before source_control_create_change_request, with the title and description you will use. It shows the owner the repository, the commit and the changed files, and waits for the answer in the chat. Only the owner can allow it: do not call it again after a Deny, and never tell the owner's answer yourself. Allow covers that one commit and title.",
+          "Asks the owner to publish this session's pushed branch to a new draft or an existing pull request. Call it after source_control_push_branch and before source_control_hand_off_change_request or source_control_create_change_request, with the title and description you will use. It shows the owner the repository, the commit and the changed files, and waits for the answer in the chat. Only the owner can allow it. Do not ask again after a Deny or supply the owner's answer yourself. Allow covers that one commit, title and description.",
         inputSchema: z.object({
+          repository: z.string().trim().min(1).optional().describe('Repository slug (owner/name) from this session environment, as used for push and create_change_request. Defaults to the session repository.'),
           title: z.string().trim().min(1).max(300),
           body: z.string().max(3000).optional().describe('The description for the pull request, exactly as you will pass it on. The owner sees it.'),
         }),
         suspendSchema: z.object({ question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string().optional() })) }),
         // No resume schema on purpose: the page then shows the question with its two choices, as it does for
         // ask_user, and other agents' approval tools, which only answer yes-or-no schemas, cannot answer it.
-        execute: async ({ title, body }, context: any) => {
+        execute: async ({ title, body, repository }, context: any) => {
           const sessionId = context?.requestContext?.get('controller')?.sessionId;
           const call = context?.agent?.toolCallId ?? context?.toolCallId;
-          const current = sessionId && (await this.#sessionProject(sessionId));
+          const current = sessionId && (await this.#sessionProject(sessionId, repository));
           if (!current || !call) throw new Error('This chat has no repository, so nothing can be published.');
           const { session, project } = current;
           if (!project) throw new Error('This server no longer has this project.');
@@ -301,7 +322,13 @@ export class SweFactory implements FactoryIntegration {
   }
 
   /** Publishing and review must agree on the primary repository and target branch. */
-  async #sessionProject(sessionId: string) {
+  async #sessionProject(sessionId: string, selected?: string) {
+    if (selected !== undefined) {
+      const found = await this.#repositoriesOf(sessionId);
+      const project = found?.repositories.find(entry => entry.slug.toLowerCase() === selected.trim().toLowerCase())?.project;
+      if (!found || !project) throw new Error(`Repository '${selected}' is not in this session's environment.`);
+      return { session: found.session, project };
+    }
     const session = await this.#control.sessions.getBySessionId(sessionId);
     if (!session?.projectRepositoryId) return;
     const linked = await this.#control.projectRepositories.get({ orgId: session.orgId, id: session.projectRepositoryId });
