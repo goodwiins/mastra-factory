@@ -322,13 +322,19 @@ export function sweep(project: Source, live: (what: { session: string; branch?: 
       if (!branch && !(await git(path, 'for-each-ref', '--count=1', '--contains', 'HEAD')).trim()) continue;
       // Git removes ignored files without warning. Only unchanged files that
       // Factory carried are disposable; unknown ignored content may be work.
-      const record = join(dirname(note), 'factory-carried.json');
-      const carried = new Map<string, CarryStamp>(existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : []);
-      const ignored = (await git(path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard')).split('\0').filter(Boolean);
-      if (ignored.some(name => {
-        const old = carried.get(name), file = join(path, name);
-        return !old || !lstatSync(file, { throwIfNoEntry: false })?.isFile() || !matches(old, stamp(file));
-      })) continue;
+      try {
+        const record = join(dirname(note), 'factory-carried.json');
+        const carried = new Map<string, CarryStamp>(existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : []);
+        const ignored = (await git(path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard')).split('\0').filter(Boolean);
+        if (ignored.some(name => {
+          const old = carried.get(name), file = join(path, name);
+          return !old || !lstatSync(file, { throwIfNoEntry: false })?.isFile() || !matches(old, stamp(file));
+        })) continue;
+      } catch (error) {
+        // A partial listing (for example, Git exceeded maxBuffer) cannot prove this copy is clean.
+        console.warn(`[sweep] Keeping ${path}. Could not check ignored files. ${String(error).split('\n')[0]}`);
+        continue;
+      }
       if (await works(main, 'worktree', 'remove', path)) removed.push(path);
     }
     return removed;

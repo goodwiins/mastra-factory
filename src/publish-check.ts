@@ -7,6 +7,10 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { mock } from 'node:test';
+
+import { RequestContext } from '@mastra/core/request-context';
+import { createSourceControlTools } from '@mastra/factory/session/source-control-tools';
 
 import { LockedSandbox, localCloneUrl, outboxOf } from './mastra/locked-sandbox.js';
 import { ALLOW, Publisher, branchName } from './mastra/publish.js';
@@ -274,11 +278,17 @@ execFileSync('/usr/bin/git', ['--git-dir', hub, 'update-ref', '-d', `refs/heads/
 // Allow, through the plug-in as Mastra calls it. The hostile settings and hooks are still in the outbox.
 const engine = new SweFactory({ data, folders: projects(), publisher });
 const sessionRow = { id: 'session-a', sessionId: 'chat-1', orgId: 'o', projectRepositoryId: 'pr', branch: BRANCH, baseBranch: 'main' };
-engine.routes({ storage: { sourceControl: {
+const control = {
   sessions: { getBySessionId: async (id: string) => (id === 'chat-1' ? sessionRow : null) },
-  projectRepositories: { get: async () => ({ repositoryId: 'r' }) },
-  repositories: { get: async () => ({ externalId: 'sample' }) },
-} } } as never);
+  projectRepositories: { get: async () => ({ id: 'pr', repositoryId: 'r', connectionId: 'c' }) },
+  connections: { get: async () => ({ id: 'c', factoryProjectId: 'p' }) },
+  repositories: { get: async () => ({ id: 'r', externalId: 'sample', slug: 'this-mac/sample', defaultBranch: 'main' }) },
+  sessionRepositories: {
+    listBySession: async () => [{ projectRepositoryId: 'pr', changeRequestId: '7' }],
+    upsert: async () => {},
+  },
+};
+engine.routes({ storage: { sourceControl: control } } as never);
 const tool: any = engine.tools().pull_request_ask_owner;
 let shownByTool: any;
 const context = (resumeData?: unknown) => ({
@@ -332,9 +342,38 @@ rmSync(join(outbox, 'hooks'), { recursive: true });
 mkdirSync(join(outbox, 'hooks'));
 const four = await a(`cd repo && echo four > four.txt && git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm four && git push -q origin ${BRANCH}`);
 ok('the session pushes a commit after the pull request was opened', four.code === 0 && there() !== tip(), four.said);
-await (await ask('Add one')).answer(ALLOW);
-const second: any = await engine.versionControl.createPullRequest({ sourceId: 'made-up/sample', title: 'Add one', baseBranch: 'main', headBranch: BRANCH } as never);
-ok('second publish returns the existing pull request, and the new commit is on the remote', second.id === '7' && second.headSha === tip() && there() === tip() && posts() === 1, second);
+const requestContext = new RequestContext();
+requestContext.set('user', { id: 'u', organizationId: 'o', workosId: 'u' } as never);
+requestContext.set('controller', { sessionId: 'chat-1', getState: () => ({}) } as never);
+const tools: any = await createSourceControlTools({ requestContext, audit: {} as never,
+  providers: [{ id: 'swe-factory', storage: control as never, versionControl: engine.versionControl }] });
+const handOff = (headSha = tip()) => tools.source_control_hand_off_change_request.execute({
+  title: 'Add one', summary: 'Updated the branch after review.', headSha,
+});
+const originalHead = there();
+let openId = '7';
+const remotePR = mock.method(engine.versionControl, 'getPullRequest', async () =>
+  ({ ...created, id: openId, headRepositoryExternalId: 'sample', headSha: there() }));
+try {
+  await fails('handoff cannot publish an unapproved update', () => handOff(), /owner has not allowed/);
+  await (await ask('Add one')).answer(ALLOW);
+  await fails('handoff cannot spend an Allow on a different commit', () => handOff('f'.repeat(40)), /commit/);
+  sessionRow.id = 'session-b';
+  await fails("handoff cannot spend another session's Allow", () => handOff(), /session/);
+  sessionRow.id = 'session-a';
+  openId = '8';
+  await fails('handoff stops if the open PR no longer matches', () => handOff(), /pull request changed/);
+  openId = '7';
+  ok('refused handoffs leave the published head alone', there() === originalHead && posts() === 1);
+  await (await ask('Add one')).answer(ALLOW);
+  const second = await handOff();
+  ok('native handoff publishes the approved outbox commit and comments on the same PR',
+    second.handedOff === 'commented' && second.changeRequestId === '7' && second.headSha === tip() && there() === tip() && posts() === 1, second);
+  await fails('the handoff used the Allow exactly once', () => publisher.publish(request()), /owner has not allowed/);
+  const beforeNote = readFileSync(calls, 'utf8');
+  ok('a handoff at the published head only comments locally', (await handOff()).handedOff === 'commented' &&
+    readFileSync(calls, 'utf8') === beforeNote);
+} finally { remotePR.mock.restore(); }
 ok('it asked GitHub for the pull request of that very branch', readFileSync(calls, 'utf8').includes(`api --method GET repos/made-up/sample/pulls -f state=open -f head=made-up:${BRANCH} -f base=main\n`));
 
 // The open pull request gets the title and description the owner allowed, and nothing the owner did not see.

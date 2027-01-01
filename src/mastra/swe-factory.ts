@@ -19,7 +19,7 @@ import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 
 import { closedForReplacement, openPullRequest, ownerLogin, pullRequest, pullRequestReads } from './github.js';
-import { Publisher } from './publish.js';
+import { Publisher, type PublicationTarget } from './publish.js';
 import { lendCommit, localCloneUrl, mirror } from './locked-sandbox.js';
 import { codex } from './codex.js';
 import { changeOf, markReady, mergeFacts, squashMerge } from './github-merge.js';
@@ -30,6 +30,7 @@ import { copiesWithCheckouts, sweep } from './worktree.js';
 import { report, ReviewOff, SecondReviews, type Reader } from './second.js';
 
 type VersionControl = NonNullable<FactoryIntegration['versionControl']>;
+type CreatePullRequest = Parameters<VersionControl['createPullRequest']>[0] & { publicationTarget?: PublicationTarget };
 type Scope = { orgId: string; userId: string; factoryProjectId: string };
 export type Profile = { name: string; path: string; base: string; github?: string };
 /** `linear` names the Linear project whose new issues come to this factory. */
@@ -153,8 +154,9 @@ export class SweFactory implements FactoryIntegration {
       return pull && this.#localHead(input.sourceId, pull);
     },
     // Publishes the one commit the owner allowed through `pull_request_ask_owner`, as a draft. Anything else is refused.
-    createPullRequest: async ({ sourceId, title, body, baseBranch, headBranch }) =>
-      pullRequest(await this.#publisher.publish({ github: sourceId, branch: headBranch, base: baseBranch, title, body }), this.projects().find(project => project.github === sourceId)?.name),
+    createPullRequest: async ({ sourceId, title, body, baseBranch, headBranch, publicationTarget }: CreatePullRequest) =>
+      pullRequest(await this.#publisher.publish({ github: sourceId, branch: headBranch, base: baseBranch, title, body,
+        target: publicationTarget }), this.projects().find(project => project.github === sourceId)?.name),
     updatePullRequest: refuse,
     closePullRequest: refuse,
     mergePullRequest: refuse,
@@ -261,7 +263,7 @@ export class SweFactory implements FactoryIntegration {
       pull_request_ask_owner: createTool({
         id: 'pull_request_ask_owner',
         description:
-          "Asks the owner whether this session's pushed branch may be published to GitHub as a draft pull request. Call it after source_control_push_branch and before source_control_create_change_request, with the title and description you will use. It shows the owner the repository, the commit and the changed files, and waits for the answer in the chat. Only the owner can allow it: do not call it again after a Deny, and never tell the owner's answer yourself. Allow covers that one commit and title.",
+          "Asks the owner to publish this session's pushed branch to a new draft or an existing pull request. Call it after source_control_push_branch and before source_control_hand_off_change_request or source_control_create_change_request, with the title and description you will use. It shows the owner the repository, the commit and the changed files, and waits for the answer in the chat. Only the owner can allow it. Do not ask again after a Deny or supply the owner's answer yourself. Allow covers that one commit, title and description.",
         inputSchema: z.object({
           repository: z.string().trim().min(1).optional().describe('Repository slug (owner/name) from this session environment, as used for push and create_change_request. Defaults to the session repository.'),
           title: z.string().trim().min(1).max(300),

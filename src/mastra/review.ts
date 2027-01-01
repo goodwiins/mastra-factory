@@ -17,8 +17,9 @@ import {
   CHANGE_REQUEST_AUTHOR_METADATA_KEY, isOpenPullRequestSource, pullRequestReviewPhase, pullRequestSourceNumber,
   pullRequestSources, reviewedPullRequest, sourceExternalId,
 } from '@mastra/factory/boards';
-import { reportedPhaseOutcome, storedOutcomeRecords } from '@mastra/factory/boards/phase-outcomes';
+import { OUTCOME_RECORDS_METADATA_KEY, reportedPhaseOutcome, storedOutcomeRecords } from '@mastra/factory/boards/phase-outcomes';
 import { applyPhaseOutcome } from '@mastra/factory/rules/phase-outcome-move';
+import { isRunBearingDecision } from '@mastra/factory/rules/run-bearing';
 import { REPOSITORY_CHOICE_KEY } from '@mastra/factory/session/work-item-repository';
 import { toBoardSource } from '@mastra/factory/boards/project-boards';
 import type { FactoryIntegration } from '@mastra/factory/integrations/base';
@@ -104,7 +105,7 @@ function tiedWithPreviousVisit(card: Card, phase: string, at: string) {
     entry.stage === phase && entry.exitedAt !== undefined && Date.parse(entry.exitedAt) === Date.parse(at));
 }
 
-const refusal = (code: 'forbidden' | 'invalid_transition' | 'stale', reason: string) =>
+const refusal = (code: 'forbidden' | 'invalid_transition' | 'stale' | 'card_busy', reason: string) =>
   ({ status: 'rejected', code, reason, transitionId: crypto.randomUUID() }) as FactoryTransitionResult;
 
 export class ReviewBoardEngine extends DispatcherBoardEngine {
@@ -244,16 +245,19 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
       if (replay) return replay as unknown as FactoryTransitionResult;
     }
     if (request.expectedRevision !== card.revision) return refusal('stale', 'The card changed before its pull request could be attached.');
-    if (card.stages.includes(request.stage)) return super.requestMove(request);
+    // An ordinary move to the current stage is a no-op. An explicit rerun
+    // starts a reviewer, so it needs the same fresh PR lookup as first entry.
+    if (card.stages.includes(request.stage) && !request.reenter) return super.requestMove(request);
     const ready = await this.#withPullRequest(request, card, match);
-    if (typeof ready !== 'string') return super.requestMove(ready);
+    if (typeof ready !== 'string') return 'status' in ready ? ready : super.requestMove(ready);
     // Mastra itself refuses a card that never had a pull request. Never reuse an old attachment.
     return pullRequestSources(card).length || typeof card.metadata?.openPullRequestNumber === 'number'
       ? refusal('invalid_transition', ready) : super.requestMove(request);
   }
 
   /** The request, after the card's pull request was attached with its newest commit. Otherwise the reason why not. */
-  async #withPullRequest(request: FactoryTransitionRequest, card: Card, match?: Match): Promise<FactoryTransitionRequest | string> {
+  async #withPullRequest(request: FactoryTransitionRequest, card: Card, match?: Match): Promise<FactoryTransitionRequest | FactoryTransitionResult | string> {
+    const rerun = request.reenter && card.stages.includes(request.stage);
     for (let attempt = 1; ; attempt++) {
       try {
         const found = match ?? await this.#find(card);
@@ -263,10 +267,20 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
           throw new Error('Waiting for the open pull request to appear.');
         }
         const { name, pull } = found;
+        // Mastra checks for busy cards when it commits the move. Check before
+        // lending, too, so a refused rerun cannot move a current reviewer's ref.
+        if (rerun) {
+          const pending = await this.#cards.listDeferredDecisions(card.orgId, card.factoryProjectId, {
+            statuses: ['pending', 'retry', 'leased'], workItemId: card.id,
+          });
+          if (pending.some(({ decision }) => isRunBearingDecision(decision)) || await this.#runs?.inFlight(request)) {
+            return refusal('card_busy', 'Wait for the current review to finish before starting another.');
+          }
+        }
         const current = await this.#cards.get({ orgId: card.orgId, id: card.id });
         if (current?.revision !== card.revision) return 'The card changed while looking for the pull request.';
         await this.#options.lend(name, pull);
-        const revision = await this.#attach(card, found);
+        const revision = await this.#attach(card, found, rerun);
         return {
           ...request,
           // Attaching changes the card's revision. A card that someone else changed meanwhile still counts as changed.
@@ -324,8 +338,14 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
   }
 
   /** Writes what a GitHub App's "pull request opened" and "new commits" events would have written. */
-  async #attach(card: Card, { pull, choice }: Match) {
+  async #attach(card: Card, { pull, choice }: Match, rerun = false) {
+    // Reentry does not start a new stage-history interval. An earlier verdict
+    // (even one inferred from the new GitHub head) cannot approve this run.
+    const records = rerun ? storedOutcomeRecords(card.metadata) : {};
+    const reset = records[card.stages[0]] !== undefined;
+    if (reset) delete records[card.stages[0]];
     const facts = {
+      ...(reset ? { [OUTCOME_RECORDS_METADATA_KEY]: records } : {}),
       // Same fields Mastra writes on a source-control tool push. The reviewer
       // starts in this repository and the original builder can still resume.
       ...(choice ? { repository: choice, [REPOSITORY_CHOICE_KEY]: { slug: choice } } : {}),
@@ -361,7 +381,7 @@ export class ReviewBoardEngine extends DispatcherBoardEngine {
     const { metadata, revision } = result.item;
     // An already attached source returns the latest card without testing expectedRevision.
     if (!result.attached && revision !== card.revision) throw new Error('The card changed while attaching the pull request.');
-    if (metadata?.openPullRequestNumber === pull.number && metadata.pullRequestHeadSha === facts.pullRequestHeadSha &&
+    if ((!reset || result.attached) && metadata?.openPullRequestNumber === pull.number && metadata.pullRequestHeadSha === facts.pullRequestHeadSha &&
         (!choice || metadata.repository === choice)) return revision;
     // It was attached before: record the new commits.
     const updated = await this.#cards.update({

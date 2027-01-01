@@ -109,3 +109,33 @@ index dd0a7f814ba7f66fc0238a524f820cfa422eb359..5aec63fa9622d19d8824969246427b95
  					visibility: parent.visibility,
  					origin: {
  						sessionId: scope.sessionId,
+diff --git a/dist/session/source-control-tools.js b/dist/session/source-control-tools.js
+--- a/dist/session/source-control-tools.js
++++ b/dist/session/source-control-tools.js
+@@ -310,1 +310,1 @@
+-	const openChangeRequest = async (tool, target, input) => {
++	const openChangeRequest = async (tool, target, input, existing) => {
+@@ -314,1 +314,7 @@
+-		const created = await target.provider.versionControl.createPullRequest({
++		if (existing && existing.baseBranch !== baseBranch) throw new Error("The open pull request targets another base branch.");
++		const created = await target.provider.versionControl.createPullRequest({
++			...target.provider.id === "swe-factory" ? { publicationTarget: {
++				sessionId: target.session.id,
++				headSha: input.headSha,
++				pullRequestId: existing?.id
++			} } : {},
+@@ -324,1 +330,6 @@
+-		if (input.headSha && created.headSha.toLowerCase() !== input.headSha.toLowerCase()) {
++		// An existing PR is checked and commented on by handoff. Never close it or report a new opening.
++		if (existing) {
++			if (created.id !== existing.id) throw new Error("The pull request changed during handoff.");
++			return created;
++		}
++		if (input.headSha && created.headSha.toLowerCase() !== input.headSha.toLowerCase()) {
+@@ -531,1 +542,5 @@
+-				const open = await openChangeRequestFor(target);
++				let open = await openChangeRequestFor(target);
++				// Local patch: a locked push only populated the outbox. Publish an approved update before comparing heads.
++				if (open && target.provider.id === "swe-factory" && open.headSha.toLowerCase() !== input.headSha.toLowerCase()) {
++					open = await openChangeRequest(HAND_OFF_CHANGE_REQUEST_TOOL, target, input, open);
++				}

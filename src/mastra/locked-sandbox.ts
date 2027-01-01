@@ -102,7 +102,10 @@ export async function mirror(data: string, { name, path }: LocalProject, after =
       if (existsSync(snapshot)) {
         const saved = JSON.parse(readFileSync(snapshot, 'utf8')) as { owner: [string, string][]; fresh: [string, string][] };
         const downloaded = new Map(saved.fresh), owner = new Map(saved.owner);
-        const changed = new Map([...known].filter(([branch, commit]) => owner.get(branch) !== commit));
+        // With no origin refs, known holds local heads. An absent remote branch
+        // says nothing about a local-only base, even when the fetch was empty.
+        const changed = new Map([...known].filter(([branch, commit]) =>
+          owner.get(branch) !== commit || (!online && !downloaded.has(branch))));
         // Another fetch may already be updating refs/fresh. Use the last complete snapshot.
         wanted = await newest(folder, changed, downloaded);
       } else wanted = await newest(folder, known, fresh);

@@ -38,14 +38,14 @@ Agent commands run on this Mac under `sandbox-exec`, not in a container or virtu
 - **Read:** those two, system tools, and the Git data of the session's projects. The contents of your real working folders, including `.env` files, stay closed. File names and sizes are visible across the Mac.
 - **Network, keychain and other apps:** no access.
 
-A `git push` in a session goes to `.data/outbox/<session>`, not to GitHub. The server publishes that commit as a draft pull request only after you choose **Allow once**. See `src/mastra/locked-sandbox.ts` and `src/mastra/publish.ts`.
+A `git push` in a session goes to `.data/outbox/<session>`. After you choose **Allow once**, Factory can publish that commit to a new draft or update the existing pull request on GitHub. A handoff at the already published commit just records a local summary. See `src/mastra/locked-sandbox.ts` and `src/mastra/publish.ts`.
 
 > [!WARNING]
 > The lock does not cover the models whose names end in `-my-mac`. With those, Claude Code works as your user, with network access and your own settings and tools. `hooks/gate.mjs` sends each of its tool calls to the server first, and the server asks you about risky ones. Pushes and draft pull requests that you set to **Always allow** go out without a question. See `./always.sh`. That is a safety check, not a lock.
 
 In every factory, each `-my-mac` session works in its own Git worktree of the project, on the card's branch: `.claude/worktrees/factory-<session>`, or the worktree that already has that branch. This keeps agents out of each other's files, and the gate turns away the changes to your main folder that it can see. It is not a lock: a script that an agent runs can still reach that folder. `.env` files and installed packages are not in a worktree. A new worktree starts from what this Mac last fetched from GitHub, and the agent is told to fetch and move it forward before its first change.
 
-The factory removes a worktree it made within an hour after you delete the session, unless it has changes that are not committed, or another session that worked in it still exists. It never removes one that another factory on this Mac made, such as one for a test. A finished card keeps its worktree until then. The branch always stays. See `src/mastra/worktree.ts`.
+Within an hour after you delete a session, Factory checks whether it can remove its worktree. It keeps a copy with uncommitted changes, another live session, or ignored files it cannot verify as unchanged files it supplied. This can include installed packages and build output. If the file list is too large to check, Factory keeps that copy and continues checking the others. It leaves other factories' worktrees and all branches alone. See `src/mastra/worktree.ts`.
 
 ### Continuing a Claude Code chat
 
@@ -224,7 +224,7 @@ GitHub runs all of them, also `lock` and `start`, on a fresh Mac for each push. 
 
 The Mastra packages have exact versions in `package.json`, because the code here leans on their insides. To upgrade on purpose, change the versions in a copy of this folder, run `pnpm install` and the checks there, and only then install the change and run `pnpm install --frozen-lockfile` here while the factory is stopped.
 
-`patches` holds changes to Mastra's own code, which `pnpm install` applies. The one for `@mastra/factory` lets a chat start side sessions when its repository is no longer in the factory's environment, and finds a model that is named without its provider. It is for one version only. When you upgrade, make it again for the new version, or remove it when `npm run checks -- side-session` passes without it.
+`pnpm install` applies the changes in `patches`. The patch for `@mastra/factory` lets a chat start side sessions when its repository leaves the factory's environment and finds a model named without its provider. It also routes a locked session's handoff through the owner-approved publisher when an open PR needs a new commit. On upgrade, run `npm run checks -- side-session,publish,review` without the patch and port any changes the new version still needs.
 
 The patch for `mastra` stops the message box from opening and closing by itself on a phone. It adds one style rule to the page. It is for one version only: when you upgrade, look at the message box on a phone without the patch, and make it again only if the box still flickers.
 

@@ -385,6 +385,14 @@ try {
   assert.equal(readFileSync(join(unknown, '.env'), 'utf8'), 'LOCAL=keep');
   console.log('PASS cleanup removes pristine carried files but preserves edited and unknown ignored files');
 
+  // A failed ls-files (including output larger than its buffer) is inconclusive for this copy only.
+  const unreadable = await copyFor(project, { id: id(37), branch: 'factory/unreadable' });
+  const later = await copyFor(project, { id: id(38), branch: 'factory/later' });
+  writeFileSync(join(git(unreadable, 'rev-parse', '--absolute-git-dir'), 'index'), 'broken index');
+  assert.deepEqual(await sweep(project, async ({ session }) => ![id(37), id(38)].includes(session)), [later]);
+  assert(existsSync(unreadable));
+  console.log('PASS a failed ignored-file listing preserves that copy and cleanup reaches the next one');
+
   // Claude Code adds this rule to the owner's own ignore file. The server has another home folder, but the rule still counts.
   const ignore = join(userInfo().homedir, '.config/git/ignore');
   if (existsSync(ignore) && readFileSync(ignore, 'utf8').includes('**/.claude/settings.local.json')) {

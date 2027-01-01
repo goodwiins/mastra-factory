@@ -38,10 +38,6 @@ git(T, 'init', '-q', '--bare', '-b', 'main', remote);
 git(T, 'init', '-q', '-b', 'main', path);
 git(path, 'remote', 'add', 'origin', remote);
 const old = commit(path, 'old');
-// On its own, because `-u` with several branches makes the last one the upstream of `main`.
-git(path, 'push', '-q', '-u', 'origin', 'main');
-git(path, 'push', '-q', 'origin', 'main:rewritten', 'main:gone');
-git(T, 'clone', '-q', remote, other);
 /** Everything in the owner's folder that a download could change. */
 const owners = () => [git(path, 'for-each-ref'), git(path, 'status', '--porcelain=v2', '--branch'), readFileSync(join(path, '.git/config'), 'utf8'), git(path, 'stash', 'list')].join('\n');
 
@@ -58,6 +54,17 @@ async function session(downloads: Downloads) {
 }
 const mirrored = (branch: string) => git(join(data, 'mirrors/sample.git'), 'rev-parse', '--verify', '-q', `refs/heads/${branch}`);
 
+const localOnly = owners();
+const empty = await session(good);
+ok('a successful fetch from an empty remote keeps the local main cloneable',
+  asked === 1 && !said.length && empty.at === old && owners() === localOnly, { empty, said });
+const cachedEmpty = await session({ ...good, every: 60_000 });
+ok('the cached empty fetch also keeps the local base', asked === 1 && cachedEmpty.at === old, cachedEmpty);
+
+// On its own, because `-u` with several branches makes the last one the upstream of `main`.
+git(path, 'push', '-q', '-u', 'origin', 'main');
+git(path, 'push', '-q', 'origin', 'main:rewritten', 'main:gone');
+git(T, 'clone', '-q', remote, other);
 const fresh = commit(other, 'new on GitHub');
 git(other, 'push', '-q', 'origin', 'main', 'main:feature/new');
 const before = owners();

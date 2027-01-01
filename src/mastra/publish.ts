@@ -44,6 +44,9 @@ export type Options = {
   gh?: string;
 };
 type Asked = { sessionId: string; name: string; github: string; branch: string; base: string; commit: string; title: string; body: string; until?: number };
+/** Mastra supplies the active session and resolved PR alongside the commit requested by the tool. */
+export type PublicationTarget = { sessionId: string; headSha?: string; pullRequestId?: string };
+type Publication = { github: string; branch: string; base: string; title: string; body?: string; target?: PublicationTarget };
 
 /** An agent's words on one line, with tricks made visible and a note when some are left out. */
 function plain(text: string, most: number) {
@@ -318,17 +321,20 @@ export class Publisher {
     return {
       allowed: true,
       commit,
-      message: `The owner allowed publishing ${commit}. Now call source_control_create_change_request with exactly this title, ${body ? 'exactly this body' : 'no body'} and headSha ${commit}. It opens a draft.`,
+      message: `The owner allowed publishing ${commit}. Use source_control_hand_off_change_request to hand off the work, or source_control_create_change_request to open or edit the draft. Pass exactly this title, ${body ? 'exactly this body' : 'no body'} and headSha ${commit}.`,
     };
   }
 
   /** Pushes the allowed commit and opens the draft pull request. Called by Mastra's own pull request tool. */
-  async publish(input: { github: string; branch: string; base: string; title: string; body?: string }) {
+  async publish(input: Publication) {
     const key = `${input.github}\n${input.branch}`;
     const answer = this.#allowed.get(key);
+    if (!answer) throw refused('The owner has not allowed this pull request.');
+    const target = input.target;
+    if (target && target.sessionId !== answer.sessionId) throw refused('The owner allowed another session.');
+    if (target?.headSha && target.headSha.toLowerCase() !== answer.commit) throw refused('The owner allowed a different commit.');
     // Used once, whatever happens next.
     this.#allowed.delete(key);
-    if (!answer) throw refused('The owner has not allowed this pull request.');
     // Serialize one branch through the draft lookup/create. Never wait here for a human.
     const previous = this.#publishing.get(key) ?? Promise.resolve();
     const result = previous.then(() => this.#publish(input, answer));
@@ -341,7 +347,7 @@ export class Publisher {
     }
   }
 
-  async #publish(input: { github: string; branch: string; base: string; title: string; body?: string }, answer: Asked) {
+  async #publish(input: Publication, answer: Asked) {
     if (!(answer.until! > Date.now())) throw refused("The owner's answer is older than ten minutes.");
     if (answer.title !== input.title || answer.base !== input.base) throw refused('The title or base branch is not the one the owner saw.');
     if (answer.body !== (input.body?.trim() ?? '')) throw refused('The description is not the one the owner saw.');
@@ -362,22 +368,21 @@ export class Publisher {
       } catch {}
       if (!behind) throw new Error(`GitHub already has a branch ${input.branch} with other commits. Nothing was published.`);
     }
+    // A handoff to an existing PR must never create a replacement or edit a different PR.
+    const expected = input.target?.pullRequestId;
+    if (expected && !(await this.#open(input))) throw refused('The open pull request changed before handoff.');
     // A plain push of one commit to one branch: never forced, and Git refuses it if the branch moved meanwhile.
     if (!(answer.until! > Date.now())) throw refused("The owner's answer is older than ten minutes.");
     if (pushed(outbox, input.branch) !== commit) throw refused("The branch moved after the owner's answer.");
     if (there !== commit) await this.#git(answer.name, ['push', '--no-verify', '--porcelain', remote, `${commit}:refs/heads/${input.branch}`], login);
     // GitHub takes one open pull request for a branch and base. The push has already brought that one up to date.
-    const open: any[] = await this.#github([
-      'api', '--method', 'GET', `repos/${input.github}/pulls`,
-      '-f', 'state=open', '-f', `head=${input.github.split('/')[0]}:${input.branch}`, '-f', `base=${input.base}`,
-    ]);
-    // Checked here too, so that another pull request is never taken for this one.
-    const existing = open.find(({ head, base }) => head.ref === input.branch && base.ref === input.base);
+    const existing = await this.#open(input);
+    if (expected && !existing) throw new Error('The branch was published, but the pull request changed during handoff.');
     if (existing) {
       // For some seconds after a push, GitHub can still show the old commit on the pull request. Mastra would take that
       // for a wrong commit and try to close it. The branch itself is right at once, so that is what counts.
       const now = (await this.#git(answer.name, ['ls-remote', remote, `refs/heads/${input.branch}`], login)).toString().split('\t')[0]?.trim();
-      if (now !== commit) return existing;
+      if (now !== commit) throw new Error('The published branch moved before the pull request could be confirmed.');
       const shown = await this.#describe(input.github, existing, answer);
       return { ...shown, head: { ...shown.head, sha: commit } };
     }
@@ -385,6 +390,16 @@ export class Publisher {
       'api', '--method', 'POST', `repos/${input.github}/pulls`,
       '-f', `title=${input.title}`, '-f', `head=${input.branch}`, '-f', `base=${input.base}`, '-f', `body=${answer.body}`, '-F', 'draft=true',
     ]);
+  }
+
+  async #open(input: Publication) {
+    const open: any[] = await this.#github([
+      'api', '--method', 'GET', `repos/${input.github}/pulls`,
+      '-f', 'state=open', '-f', `head=${input.github.split('/')[0]}:${input.branch}`, '-f', `base=${input.base}`,
+    ]);
+    const expected = input.target?.pullRequestId;
+    return open.find(({ number, head, base }) => head.ref === input.branch && base.ref === input.base &&
+      (!expected || String(number) === expected));
   }
 
   /** Gives an open pull request the title and description the owner allowed. Without a description, the old one stays. */

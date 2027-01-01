@@ -76,7 +76,7 @@ const boards = createBoardRegistry();
 let working = false;
 let duringRunCheck: (() => Promise<void>) | undefined;
 const inFlight = async () => { await duringRunCheck?.(); return working; };
-const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards }), workItems: cards, boards };
+const context = { runs: { inFlight, stop: async () => false } as never, transitionService: new FactoryTransitionService({ configVersion: 'check', storage: cards, boards, runInFlight: inFlight }), workItems: cards, boards };
 const integration = new SweFactory({ data, folders: [
   { name: 'sample', github: GITHUB, base: 'develop', path: data },
   { name: 'app', github: 'made-up/app', base: 'main', path: data },
@@ -644,6 +644,47 @@ ok('a fresh request to the current Review stage cannot refresh its head', (await
 await review(replayCard.id, 'approve', 'Good.');
 const replayVerdicts = reviews.verdicts({ sourceId: GITHUB, pullRequestId: '91' });
 ok('a verdict inferred from the new GitHub head cannot credit the old review', !(await engine.approved('github:11:pull-request:91', replayVerdicts)));
+const revisit = await engine.requestMove({ ...replayRequest, reenter: true, expectedRevision: (await at(replayCard.id)).revision,
+  ingress: { type: 'human', identity: 'after-inferred-verdict' } });
+const revisitQueue = await queued();
+ok('refreshing the head for a rerun cannot turn the earlier verdict into an approval', revisit.status === 'accepted' &&
+  revisitQueue === 'factory-review' && (await at(replayCard.id)).metadata?.pullRequestHeadSha === second &&
+  !(await engine.approved('github:11:pull-request:91', replayVerdicts)), revisit);
+
+const rerunCard = await newCard('Rerun review', 'factory/rerun');
+rows = [row(95, 'factory/rerun', first)];
+await human(rerunCard.id, 'pr-review');
+const beforeRerun = await at(rerunCard.id);
+const rerunRequest = { ...replayRequest, workItemId: rerunCard.id, reenter: true, expectedRevision: beforeRerun.revision,
+  ingress: { type: 'human', identity: 'rerun-review' } } as const;
+rows = [row(95, 'factory/rerun', second)];
+const pending = await engine.requestMove({ ...rerunRequest, ingress: { type: 'human', identity: 'still-queued' } });
+const originalQueue = await queued();
+ok('a queued review keeps its original head', pending.status === 'rejected' && pending.code === 'card_busy' &&
+  (await at(rerunCard.id)).revision === beforeRerun.revision && lent.get(95) === first && originalQueue === 'factory-review', pending);
+working = true;
+const running = await engine.requestMove({ ...rerunRequest, ingress: { type: 'human', identity: 'still-running' } });
+working = false;
+ok('a running review keeps its original head', running.status === 'rejected' && running.code === 'card_busy' &&
+  (await at(rerunCard.id)).revision === beforeRerun.revision && lent.get(95) === first && !(await queued()), running);
+rows = [];
+const unavailable = await engine.requestMove({ ...rerunRequest, ingress: { type: 'human', identity: 'missing-pr' } });
+ok('a rerun cannot fall back to a stale attachment when the PR is gone', unavailable.status === 'rejected' &&
+  (await at(rerunCard.id)).revision === beforeRerun.revision && lent.get(95) === first && !(await queued()), unavailable);
+rows = [row(95, 'factory/rerun', second)];
+const rerun = await engine.requestMove(rerunRequest);
+const rerunQueue = await queued();
+const refreshed = await at(rerunCard.id);
+ok('an explicit rerun lends and records the current head before starting one reviewer', rerun.status === 'accepted' &&
+  rerunQueue === 'factory-review' && refreshed.metadata?.pullRequestHeadSha === second && lent.get(95) === second, { rerun, rerunQueue });
+rows = [row(95, 'factory/rerun', first)];
+const repeated = await engine.requestMove(rerunRequest);
+ok('replaying a rerun cannot change the head or start a second reviewer', JSON.stringify(repeated) === JSON.stringify(rerun) &&
+  (await at(rerunCard.id)).revision === refreshed.revision && lent.get(95) === second && !(await queued()), repeated);
+rows = [row(95, 'factory/rerun', second)];
+await review(rerunCard.id, 'approve', 'Approved the refreshed commit.');
+const rerunVerdicts = reviews.verdicts({ sourceId: GITHUB, pullRequestId: '95' });
+ok('the rerun can approve the new commit', await engine.approved('github:11:pull-request:95', rerunVerdicts) === second, rerunVerdicts);
 
 const staleCard = await newCard('Stale review entry', 'factory/stale-entry');
 rows = [row(92, 'factory/stale-entry', first)];
